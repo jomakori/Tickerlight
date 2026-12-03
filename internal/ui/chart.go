@@ -191,7 +191,7 @@ func chartDomain(buckets []tickerdata.Bucket) (lo, hi float64) {
 }
 
 // CalibrationChart renders the win-rate-vs-stated-probability scatter.
-func CalibrationChart(buckets []tickerdata.Bucket, limits tickerdata.Limits) string {
+func CalibrationChart(buckets []tickerdata.Bucket, lim EngineLimits) string {
 	const (
 		w   = 600
 		h   = 500
@@ -243,14 +243,14 @@ func CalibrationChart(buckets []tickerdata.Bucket, limits tickerdata.Limits) str
 		mid := bk.Midpoint(i)
 		wr := float64(bk.Wins) / float64(bk.N)
 		cx, cy := x(mid), y(wr)
-		if bk.N >= limits.MinN {
+		if lim.Floor <= 0 || bk.N >= lim.Floor {
 			good = append(good, [2]float64{cx, cy})
 			marks.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="7" fill="#D2F23C" stroke="#0D100F" stroke-width="2"><title>%s: n=%d, win rate %s</title></circle>`,
 				cx, cy, escText(bk.Label), bk.N, Pct(wr, 1)))
 			continue
 		}
 		marks.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="18" height="18" rx="4" fill="url(#hatch)" stroke="#A9B0A6" stroke-width="1.5" stroke-dasharray="3 2"><title>%s: n=%d — insufficient (n&lt;%d)</title></rect><text x="%.1f" y="%.1f" text-anchor="middle" fill="#A9B0A6" font-size="11" %s>n=%d · insufficient</text>`,
-			cx-9, cy-9, escText(bk.Label), bk.N, limits.MinN, math.Min(cx, float64(w-r-64)), cy+28, mono, bk.N))
+			cx-9, cy-9, escText(bk.Label), bk.N, lim.Floor, math.Min(cx, float64(w-r-64)), cy+28, mono, bk.N))
 	}
 	if len(good) > 1 {
 		path := strings.Builder{}

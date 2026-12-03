@@ -139,10 +139,19 @@ func Map(records []Record) []tickerdata.Attempt {
 
 	ordered := make([]int64, 0, len(records))
 	byID := make(map[int64]*slot, len(records))
+	// stagesSeen records the chain stage each attempt actually appeared at,
+	// so the detail panel can draw what happened rather than a full walk.
+	stagesSeen := make(map[int64]map[string]bool, len(records))
 
 	for _, r := range records {
 		if r.Stage == stageSupervisor || r.Stage == stageRevocation {
 			continue
+		}
+		if r.Stage != "" {
+			if stagesSeen[r.AttemptID] == nil {
+				stagesSeen[r.AttemptID] = make(map[string]bool, 4)
+			}
+			stagesSeen[r.AttemptID][r.Stage] = true
 		}
 		if r.Stage == stageIntent {
 			// An intent record has no terminal outcome to show yet.
@@ -192,10 +201,27 @@ func Map(records []Record) []tickerdata.Attempt {
 	rows := make([]tickerdata.Attempt, 0, len(ordered))
 	for _, id := range ordered {
 		if s := byID[id]; s != nil && s.seen {
-			rows = append(rows, s.attempt)
+			attempt := s.attempt
+			attempt.Stages = stagesInOrder(stagesSeen[id])
+			rows = append(rows, attempt)
 		}
 	}
 	return withRollingCaps(rows)
+}
+
+// stagesInOrder returns the recorded stage names in chain order. Names the
+// console does not know are dropped, since they have no place in the chain.
+func stagesInOrder(seen map[string]bool) []string {
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, name := range tickerdata.Stages {
+		if seen[name] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // attemptFor renders one journal record as an attempt row.
@@ -262,14 +288,46 @@ func outcomeFor(r Record) (tickerdata.Outcome, bool) {
 		if r.Outcome != outcomeBlocked {
 			return "", false
 		}
-		reason := strings.ToLower(r.ReasonCode)
-		if strings.Contains(reason, "kill") || strings.Contains(reason, "halt") {
+		if reason := strings.ToLower(r.ReasonCode); strings.Contains(reason, "kill") || strings.Contains(reason, "halt") {
 			return tickerdata.Kill, true
 		}
-		return tickerdata.Cap, true
+		switch reasonCategory(r.ReasonCode) {
+		case "arm":
+			return tickerdata.Arm, true
+		case "caps":
+			return tickerdata.Cap, true
+		case "judge":
+			return tickerdata.Judge, true
+		case "engine":
+			return tickerdata.Engine, true
+		}
+		// A code the taxonomy cannot place is dropped rather than blamed
+		// on a cap the console cannot vouch for.
+		return "", false
 	default:
 		return "", false
 	}
+}
+
+// reasonCategory sorts the server's reason codes into the gate that produced
+// them. Matching on prefixes is deliberate: the server owns the code list and
+// the console groups it, so a new not_armed_* is an arm refusal without a
+// console change. An empty or unplaceable code returns "".
+func reasonCategory(code string) string {
+	c := strings.ToLower(strings.TrimSpace(code))
+	switch {
+	case strings.Contains(c, "not_armed"):
+		return "arm"
+	case strings.Contains(c, "cap"):
+		return "caps"
+	case strings.Contains(c, "judge"), strings.Contains(c, "confidence"),
+		strings.Contains(c, "threshold"), strings.Contains(c, "setup"),
+		strings.Contains(c, "hold"):
+		return "judge"
+	case strings.Contains(c, "jev"), strings.Contains(c, "engine"):
+		return "engine"
+	}
+	return ""
 }
 
 // detailFor renders the operator-facing explanation: the reason code, plus

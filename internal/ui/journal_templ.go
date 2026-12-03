@@ -786,7 +786,7 @@ func AttemptDetail(d JournalData) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		for i, st := range StagesOf(*d.Selected) {
+		for i, st := range StagesOf(*d.Selected, d.PolicyLimits()) {
 			{
 				templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
 				templ_7745c5c3_Buffer := templ.GetBuffer()

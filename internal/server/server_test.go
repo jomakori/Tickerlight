@@ -14,6 +14,7 @@ import (
 
 	"github.com/jomakori/tickerlight/internal/decisionsread"
 	"github.com/jomakori/tickerlight/internal/journalread"
+	"github.com/jomakori/tickerlight/internal/status"
 	"github.com/jomakori/tickerlight/internal/tickerdata"
 	"github.com/jomakori/tickerlight/internal/web"
 )
@@ -757,6 +758,9 @@ func journalHandler(t *testing.T, records []journalread.Record) http.Handler {
 		Now:    func() time.Time { return tickerdata.SampleNow },
 		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Source: "attempt journal",
+		Status: func() status.Snapshot {
+			return status.Snapshot{Available: true, PerOrderCapCents: 5000, DailyCapCents: 15000, JudgeThreshold: 0.5, CalibrationMinSamples: 100}
+		},
 	})
 }
 

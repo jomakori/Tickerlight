@@ -234,6 +234,75 @@ func (v View) Caps() CapsView {
 	}
 }
 
+// EngineLimits is the policy the engine reports enforcing, resolved once for
+// the panels that print it. A figure the snapshot did not carry is reported
+// as unknown: the console never substitutes a fixture number for a real one.
+type EngineLimits struct {
+	// Known reports that the caps came from an engine snapshot. The built-in
+	// sample ledger also sets it, from the fixture that ledger is written
+	// against.
+	Known    bool
+	PerOrder float64
+	Daily    float64
+	// JudgeMin is zero when the status file carried no threshold.
+	JudgeMin float64
+	// Floor is zero when no calibration floor is in force or known.
+	Floor int
+}
+
+// PolicyLimits resolves the caps, judge threshold and calibration floor the
+// panels print. A journal-backed console whose snapshot could not be read
+// reports every value as unknown rather than borrowing the sample policy.
+func (v View) PolicyLimits() EngineLimits {
+	if snap := v.snapshot(); snap.Available {
+		return EngineLimits{
+			Known:    true,
+			PerOrder: dollars(snap.PerOrderCapCents),
+			Daily:    dollars(snap.DailyCapCents),
+			JudgeMin: snap.JudgeThreshold,
+			Floor:    snap.CalibrationMinSamples,
+		}
+	}
+	if v.Source == "" {
+		l := tickerdata.DefaultLimits()
+		return EngineLimits{Known: true, PerOrder: l.PerOrder, Daily: l.Daily, JudgeMin: l.JudgeMin, Floor: l.MinN}
+	}
+	return EngineLimits{}
+}
+
+// PerOrderText renders the per-order cap, or unknown when the snapshot has
+// not been read.
+func (l EngineLimits) PerOrderText() string {
+	if !l.Known {
+		return "unknown"
+	}
+	return USD(l.PerOrder)
+}
+
+// DailyText renders the rolling-24h cap, or unknown.
+func (l EngineLimits) DailyText() string {
+	if !l.Known {
+		return "unknown"
+	}
+	return USD(l.Daily)
+}
+
+// JudgeText renders the judge threshold, or unknown.
+func (l EngineLimits) JudgeText() string {
+	if l.JudgeMin <= 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("%.2f", l.JudgeMin)
+}
+
+// FloorText renders the calibration floor, or unknown.
+func (l EngineLimits) FloorText() string {
+	if l.Floor <= 0 {
+		return "unknown"
+	}
+	return strconv.Itoa(l.Floor)
+}
+
 // NewView builds the default view over a ledger.
 func NewView(rows []tickerdata.Attempt, now time.Time) View {
 	return View{
@@ -355,19 +424,30 @@ func Pad4(n int) string { return fmt.Sprintf("%04d", n) }
 // journal) reports that code instead of a sentence computed from the
 // sample policy: the console does not know the live caps, and inventing a
 // figure would tell an operator that a real refusal happened against a
-// limit that was never in force.
+// limit that was never in force. Sentences therefore name the gate and
+// never a figure; the figures live in EngineLimits, which the panels print
+// from the engine's own status file.
 func ReasonText(r tickerdata.Attempt) string {
-	l := tickerdata.DefaultLimits()
 	switch r.Outcome {
+	case tickerdata.Arm:
+		if r.Detail == "" {
+			return "Blocked at the arm gate"
+		}
+		return "Blocked at the arm gate — " + r.Detail
+	case tickerdata.Engine:
+		if r.Detail == "" {
+			return "Engine failure"
+		}
+		return "Engine failure — " + r.Detail
 	case tickerdata.Cap:
 		if r.Detail != "" {
 			return "Blocked by cap — " + r.Detail
 		}
-		if r.Notional > l.PerOrder {
-			return fmt.Sprintf("Blocked by cap — %s exceeds the per-order cap of %s", USD(r.Notional), USD(l.PerOrder))
-		}
-		return fmt.Sprintf("Blocked by cap — %s would exceed the rolling-24h cap of %s", USD(r.Notional), USD(l.Daily))
+		return "Blocked by cap"
 	case tickerdata.Kill:
+		if r.Detail == "" {
+			return "Blocked by kill switch"
+		}
 		return "Blocked by kill switch — " + r.Detail
 	case tickerdata.Judge:
 		p := r.P
@@ -377,7 +457,7 @@ func ReasonText(r tickerdata.Attempt) string {
 		if p == 0 && r.Detail != "" {
 			return "Blocked by judge — " + r.Detail
 		}
-		return fmt.Sprintf("Blocked by judge — p=%.2f is below the %.2f threshold", p, l.JudgeMin)
+		return fmt.Sprintf("Blocked by judge — p=%.2f is below the threshold", p)
 	case tickerdata.Venue:
 		return fmt.Sprintf("Venue rejected — %s: %s", tickerdata.VenueName(r.Venue), r.Detail)
 	default:

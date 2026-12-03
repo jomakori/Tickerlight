@@ -106,19 +106,20 @@ func TestCooldownText(t *testing.T) {
 }
 
 func TestReasonTextNamesTheActualGate(t *testing.T) {
-	lim := tickerdata.DefaultLimits()
-	// An order above the per-order cap must say so, not blame the rolling cap.
-	overOrder := ReasonText(tickerdata.Attempt{Outcome: tickerdata.Cap, Notional: lim.PerOrder + 100})
-	if !strings.Contains(overOrder, "per-order cap") {
-		t.Errorf("cap reason = %q, want the per-order cap named", overOrder)
-	}
-	rolling := ReasonText(tickerdata.Attempt{Outcome: tickerdata.Cap, Notional: lim.PerOrder})
-	if !strings.Contains(rolling, "rolling-24h cap") || strings.Contains(rolling, "per-order") {
-		t.Errorf("cap reason = %q, want only the rolling-24h cap", rolling)
+	// The sentence names the gate that refused, and carries no money figure or
+	// threshold the console cannot read from the engine: an invented cap is how
+	// the old panel blamed a $500 limit for a $0 blocked order.
+	capReason := ReasonText(tickerdata.Attempt{Outcome: tickerdata.Cap})
+	if !strings.Contains(capReason, "cap") || strings.Contains(capReason, "$") {
+		t.Errorf("cap reason = %q, want the cap gate named and no dollar figure", capReason)
 	}
 	judge := ReasonText(tickerdata.Attempt{Outcome: tickerdata.Judge, P: 0.42})
-	if !strings.Contains(judge, "0.42") || !strings.Contains(judge, "0.60") {
-		t.Errorf("judge reason = %q, want both p and threshold", judge)
+	if !strings.Contains(judge, "0.42") || strings.Contains(judge, "0.60") {
+		t.Errorf("judge reason = %q, want the recorded p and no invented threshold", judge)
+	}
+	arm := ReasonText(tickerdata.Attempt{Outcome: tickerdata.Arm, Detail: "not_armed_missing_file"})
+	if !strings.Contains(arm, "arm gate") {
+		t.Errorf("arm reason = %q, want the arm gate named", arm)
 	}
 	venue := ReasonText(tickerdata.Attempt{Outcome: tickerdata.Venue, Venue: "binance-testnet", Detail: "insufficient margin"})
 	if !strings.Contains(venue, "BINANCE") || !strings.Contains(venue, "insufficient margin") {
@@ -338,8 +339,8 @@ func TestCalibrationDataDerivesRows(t *testing.T) {
 	v := NewView(tickerdata.Sample(), tickerdata.SampleNow)
 	d := v.Calibration()
 
-	if d.MinN != v.Limits.MinN {
-		t.Errorf("MinN = %d, want %d", d.MinN, v.Limits.MinN)
+	if d.Lim.Floor != v.Limits.MinN {
+		t.Errorf("MinN = %d, want %d", d.Lim.Floor, v.Limits.MinN)
 	}
 	if len(d.Rows) != len(d.Buckets) || len(d.Rows) == 0 {
 		t.Fatalf("rows = %d, buckets = %d", len(d.Rows), len(d.Buckets))
@@ -348,7 +349,7 @@ func TestCalibrationDataDerivesRows(t *testing.T) {
 	for i, row := range d.Rows {
 		n += row.N
 		wins += row.Wins
-		if row.N >= d.MinN {
+		if row.N >= d.Lim.Floor {
 			meets++
 		}
 		if row.Label != d.Buckets[i].Label {
@@ -367,8 +368,8 @@ func TestCalibrationDataDerivesRows(t *testing.T) {
 		if diff := row.Delta - (row.Rate - row.Stated); diff > 1e-9 || diff < -1e-9 {
 			t.Errorf("row %d delta = %v, want rate-stated", i, row.Delta)
 		}
-		if row.Low != (row.N < d.MinN) {
-			t.Errorf("row %d Low = %v with n=%d, floor=%d", i, row.Low, row.N, d.MinN)
+		if row.Low != (row.N < d.Lim.Floor) {
+			t.Errorf("row %d Low = %v with n=%d, floor=%d", i, row.Low, row.N, d.Lim.Floor)
 		}
 	}
 	if d.Sample != n || d.Wins != wins || d.MeetsN != meets {
@@ -443,12 +444,11 @@ func TestRiskStateWithoutLimitsDoesNotDivideByZero(t *testing.T) {
 func TestRiskChecksReflectState(t *testing.T) {
 	v := NewView(tickerdata.Sample(), tickerdata.SampleNow)
 	checks := riskChecks(v.RiskState())
-	if len(checks) != 6 {
-		t.Fatalf("len(checks) = %d, want the six pre-trade checks", len(checks))
+	if len(checks) != 5 {
+		t.Fatalf("len(checks) = %d, want the five checks the engine actually runs", len(checks))
 	}
 	wantLabels := []string{
 		"rolling 24h within daily cap",
-		"drawdown within limit",
 		"judge score above threshold",
 		"calibration sample above floor",
 		"symbol allowlisted",
@@ -462,12 +462,12 @@ func TestRiskChecksReflectState(t *testing.T) {
 			t.Errorf("check %d (%s) has no observed value", i, checks[i].Label)
 		}
 	}
-	// The ledger side of the six checks passes on the sample fixture, except the
+	// The ledger side of the checks passes on the sample fixture, except the
 	// calibration floor: the scored attempts that reached a venue sit below the
 	// twenty-sample minimum, and the panel must say so instead of borrowing the
 	// old fixture total. The arming flag does not pass either, because the
 	// default view is disarmed.
-	if !checks[0].OK || !checks[1].OK || !checks[2].OK || checks[3].OK || !checks[4].OK {
+	if !checks[0].OK || !checks[1].OK || checks[2].OK || !checks[3].OK {
 		t.Errorf("sample ledger should pass cap/drawdown/judge/symbols and fail only the calibration floor: %+v", checks)
 	}
 	wantSample := 0
@@ -476,34 +476,35 @@ func TestRiskChecksReflectState(t *testing.T) {
 			wantSample++
 		}
 	}
-	if !strings.Contains(checks[3].Value, fmt.Sprintf("%d", wantSample)) || !strings.Contains(checks[3].Value, "20") {
-		t.Errorf("calibration check = %+v, want the observed score count against the floor", checks[3])
+	if !strings.Contains(checks[2].Value, fmt.Sprintf("%d", wantSample)) || !strings.Contains(checks[2].Value, "20") {
+		t.Errorf("calibration check = %+v, want the observed score count against the floor", checks[2])
 	}
 
 	// Reaching the floor flips the calibration check.
 	enriched := v.RiskState()
 	enriched.CalN = enriched.Limits.MinN
-	if c := riskChecks(enriched)[3]; !c.OK {
+	if c := riskChecks(enriched)[2]; !c.OK {
 		t.Errorf("calibration check = %+v, want passing at the floor", c)
 	}
-	if checks[5].OK || !strings.Contains(checks[5].Value, "DISARMED") {
-		t.Errorf("arming check = %+v, want a failing DISARMED line on the default view", checks[5])
+	if checks[4].OK || !strings.Contains(checks[4].Value, "DISARMED") {
+		t.Errorf("arming check = %+v, want a failing DISARMED line on the default view", checks[4])
 	}
 
 	// Arming is engine state; the check must follow it, not hard-code FAIL.
 	armed := NewView(tickerdata.Sample(), tickerdata.SampleNow)
 	armed.Source = "attempt journal"
-	armed.Status = status.Snapshot{Available: true, Mode: status.ModePaper, Armed: true}
-	if c := riskChecks(armed.RiskState())[5]; !c.OK || !strings.Contains(c.Value, "ARMED") {
+	armed.Status = status.Snapshot{Available: true, Mode: status.ModePaper, Armed: true, JudgeThreshold: 0.5, CalibrationMinSamples: 100}
+	if c := riskChecks(armed.RiskState())[4]; !c.OK || !strings.Contains(c.Value, "ARMED") {
 		t.Errorf("arming check with the engine armed = %+v, want a passing ARMED line", c)
 	}
 
-	// A blown drawdown must flip its check.
-	blown := NewView(tickerdata.Sample(), tickerdata.SampleNow)
-	d := blown.RiskState()
+	// The engine runs no drawdown pre-trade check, so the panel shows none.
+	d := NewView(tickerdata.Sample(), tickerdata.SampleNow).RiskState()
 	d.Drawdown = d.Limits.Drawdown + 1
-	if c := riskChecks(d)[1]; c.OK {
-		t.Errorf("drawdown check = %+v, want failing when drawdown exceeds the limit", c)
+	for _, c := range riskChecks(d) {
+		if strings.Contains(c.Label, "drawdown") {
+			t.Errorf("risk checks contain %q, want no drawdown check the engine does not run", c.Label)
+		}
 	}
 
 	// A cap breach must flip the daily check.
@@ -516,7 +517,7 @@ func TestRiskChecksReflectState(t *testing.T) {
 	// A judge mean under threshold must flip the judge check.
 	lowP := d
 	lowP.MeanP = d.Limits.JudgeMin - 0.01
-	if c := riskChecks(lowP)[2]; c.OK {
+	if c := riskChecks(lowP)[1]; c.OK {
 		t.Errorf("judge check = %+v, want failing below threshold", c)
 	}
 }
@@ -524,7 +525,7 @@ func TestRiskChecksReflectState(t *testing.T) {
 func TestStagesOfCoversEveryStage(t *testing.T) {
 	rows := tickerdata.Sample()
 	for _, r := range rows {
-		stages := StagesOf(r)
+		stages := StagesOf(r, EngineLimits{})
 		if len(stages) != len(tickerdata.Stages) {
 			t.Fatalf("attempt %d: %d stages, want %d", r.ID, len(stages), len(tickerdata.Stages))
 		}
@@ -551,7 +552,7 @@ func TestStagesOfCoversEveryStage(t *testing.T) {
 
 func TestStagesOfUnreachedStagesSayWhy(t *testing.T) {
 	blocked := tickerdata.Attempt{Outcome: tickerdata.Judge, P: 0.4, Qty: 1, Px: 10}
-	stages := StagesOf(blocked)
+	stages := StagesOf(blocked, EngineLimits{})
 	for i := 2; i < len(stages); i++ {
 		if stages[i].Class != "nr" {
 			t.Fatalf("stage %d class = %q, want nr", i, stages[i].Class)
@@ -585,7 +586,7 @@ func TestChipAndOptionHelpers(t *testing.T) {
 	if got := FilterOutcomeLabel("venue"); got != "Venue rejected" {
 		t.Errorf("FilterOutcomeLabel(venue) = %q", got)
 	}
-	if len(outcomeOptions()) != 6 || len(chipOptions()) != 7 {
+	if len(outcomeOptions()) != 8 || len(chipOptions()) != 9 {
 		t.Errorf("options = %d outcomes, %d chips", len(outcomeOptions()), len(chipOptions()))
 	}
 	if got := currentPage(true); got != "page" {
@@ -643,8 +644,8 @@ func TestCalibrationDerivesBucketsFromRows(t *testing.T) {
 	if d.Rows[1].Label != "0.80–0.90" || d.Rows[1].N != 1 {
 		t.Errorf("second band = %+v, want the 0.80–0.90 singleton", d.Rows[1])
 	}
-	if d.MeetsN != 0 || d.MinN != 20 {
-		t.Errorf("MeetsN/MinN = %d/%d, want 0/20 for three-attempt bands", d.MeetsN, d.MinN)
+	if d.MeetsN != 0 || d.Lim.Floor != 20 {
+		t.Errorf("MeetsN/MinN = %d/%d, want 0/20 for three-attempt bands", d.MeetsN, d.Lim.Floor)
 	}
 	if !first.Low {
 		t.Error("three attempts should be marked below the minimum sample")
@@ -700,7 +701,7 @@ func TestCalibrationChartFollowsTheDerivedBuckets(t *testing.T) {
 		{ID: 1, Outcome: tickerdata.Filled, Confidence: scored(0.05)},
 		{ID: 2, Outcome: tickerdata.Cap, Confidence: scored(0.15)},
 	})
-	svg := CalibrationChart(low.Buckets, tickerdata.DefaultLimits())
+	svg := CalibrationChart(low.Buckets, EngineLimits{Known: true, Floor: 20})
 	if !strings.Contains(svg, ">0.0</text>") {
 		t.Errorf("derived chart axis does not reach 0.0:\n%s", svg)
 	}
@@ -709,7 +710,7 @@ func TestCalibrationChartFollowsTheDerivedBuckets(t *testing.T) {
 	}
 
 	// The sample still plots on its original window.
-	sampleSVG := CalibrationChart(tickerdata.CalSample(), tickerdata.DefaultLimits())
+	sampleSVG := CalibrationChart(tickerdata.CalSample(), CalibrationData{Lim: EngineLimits{Floor: 20}}.Lim)
 	if !strings.Contains(sampleSVG, ">0.4</text>") || !strings.Contains(sampleSVG, ">1.0</text>") {
 		t.Errorf("sample chart axis changed:\n%s", sampleSVG)
 	}
@@ -719,7 +720,7 @@ func TestJudgeStageShowsTheRecordedScore(t *testing.T) {
 	// The judge stage reports the score the journal recorded, and a dash when it
 	// recorded none — it must not fall back to the attempt's zero-valued field.
 	scoredAttempt := tickerdata.Attempt{Outcome: tickerdata.Filled, Confidence: scored(0.73)}
-	st := StagesOf(scoredAttempt)[1]
+	st := StagesOf(scoredAttempt, EngineLimits{Known: true, PerOrder: 50, Daily: 150, JudgeMin: 0.5, Floor: 20})[1]
 	if st.KV[0].Key != "score" || st.KV[0].Value != "0.73" {
 		t.Errorf("judge stage KV = %+v, want the recorded 0.73", st.KV)
 	}
@@ -727,7 +728,7 @@ func TestJudgeStageShowsTheRecordedScore(t *testing.T) {
 		t.Errorf("judge check = %+v, want 0.73 above the threshold", st.Checks[0])
 	}
 
-	unscored := StagesOf(tickerdata.Attempt{Outcome: tickerdata.Cap})[1]
+	unscored := StagesOf(tickerdata.Attempt{Outcome: tickerdata.Cap}, EngineLimits{Known: true, PerOrder: 50, Daily: 150, JudgeMin: 0.5, Floor: 20})[1]
 	if unscored.KV[0].Value != "—" {
 		t.Errorf("unscored judge stage shows %q, want a dash", unscored.KV[0].Value)
 	}

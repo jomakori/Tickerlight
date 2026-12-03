@@ -9,7 +9,7 @@ templ Calibration(d CalibrationData) {
 	<section class="grid" aria-label="Calibration">
 		<div class="card c12">
 			<div class="row">
-				<h2>Calibration <span class="nd">· judge ≥ { Pct(d.Limits.JudgeMin, 0) } · minimum n { strconv.Itoa(d.MinN) }</span></h2>
+				<h2>Calibration <span class="nd">· judge ≥ { d.Lim.JudgeText() } · minimum n { d.Lim.FloorText() }</span></h2>
 				<span class="tx2">{ strconv.Itoa(d.Sample) } scored attempts · { strconv.Itoa(d.Excluded) } excluded (no score) · { strconv.Itoa(d.MeetsN) } of { strconv.Itoa(len(d.Rows)) } buckets meet the floor</span>
 			</div>
 			if d.Empty {
@@ -27,7 +27,7 @@ templ Calibration(d CalibrationData) {
 				<div><span class="lbl">Mean stated p</span><span class="num n32">{ Pct(d.MeanStated(), 1) }</span></div>
 				<div><span class="lbl">Buckets under floor</span><span class="num n32">{ strconv.Itoa(len(d.Rows) - d.MeetsN) }</span></div>
 			</div>
-			<div class="chart-box" data-chart>@templ.Raw(CalibrationChart(d.Buckets, d.Limits))</div>
+			<div class="chart-box" data-chart>@templ.Raw(CalibrationChart(d.Buckets, d.Lim))</div>
 			<p class="tx2" style="margin:12px 0 0">
 				Dots are realized win rate per probability bucket; the dashed diagonal is perfect calibration. A bucket with n below the floor is drawn hatched and cannot promote anything.
 			</p>

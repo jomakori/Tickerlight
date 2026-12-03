@@ -27,17 +27,27 @@ type Stage struct {
 	Reason string
 }
 
-// StagesOf walks the four stages for one attempt and returns what the detail
-// panel shows for each: values seen, checks run, and the plain-language reason
-// when the chain stops.
-func StagesOf(r tickerdata.Attempt) []Stage {
-	lim := tickerdata.DefaultLimits()
+// StagesOf walks the stages the journal recorded for one attempt and returns
+// what the detail panel shows for each: values seen, checks run, and the
+// plain-language reason when the chain stops. Stages the journal never wrote
+// are omitted, so a one-stage refusal is not drawn as a four-stage walk. The
+// policy figures come from the engine's own status; when it was not readable
+// the checks that need a figure are left out rather than judged against a
+// default.
+func StagesOf(r tickerdata.Attempt, lim EngineLimits) []Stage {
 	meta := r.Outcome.Meta()
 	out := make([]Stage, 0, len(tickerdata.Stages))
 	names := []string{"Intent", "Judge", "Gate", "Venue"}
 	prevBlocked := false
+	recorded := make(map[string]bool, len(r.Stages))
+	for _, s := range r.Stages {
+		recorded[s] = true
+	}
 
 	for i := range tickerdata.Stages {
+		if r.Stages != nil && !recorded[tickerdata.Stages[i]] {
+			continue
+		}
 		st := Stage{Name: names[i], Time: "—"}
 		if i == 0 {
 			st.Time = HMS(r.TS)
@@ -74,26 +84,29 @@ func StagesOf(r tickerdata.Attempt) []Stage {
 			if scored {
 				pText = fmt.Sprintf("%.2f", score)
 			}
-			st.KV = []KV{{"score", pText}, {"threshold", fmt.Sprintf("%.2f", lim.JudgeMin)}}
-			st.Checks = []Check{
-				{"score ≥ threshold", fmt.Sprintf("%s ≥ %.2f", pText, lim.JudgeMin), scored && score >= lim.JudgeMin},
+			st.KV = []KV{{"score", pText}, {"threshold", lim.JudgeText()}}
+			if lim.JudgeMin > 0 {
+				st.Checks = []Check{
+					{"score ≥ threshold", fmt.Sprintf("%s ≥ %.2f", pText, lim.JudgeMin), scored && score >= lim.JudgeMin},
+				}
 			}
-			if r.Outcome == tickerdata.Judge {
+			if r.Outcome == tickerdata.Judge || r.Outcome == tickerdata.Engine {
 				st.Reason = ReasonText(r)
 			}
 		case 2:
 			st.KV = []KV{
-				{"per-order cap", USD(lim.PerOrder)},
-				{"daily cap", USD(lim.Daily)},
+				{"per-order cap", lim.PerOrderText()},
+				{"daily cap", lim.DailyText()},
 				{"rolling 24h before", USD(r.CapBefore)},
 				{"rolling 24h after", USD(r.CapAfter)},
 			}
-			orderOK := r.Notional <= lim.PerOrder
-			st.Checks = []Check{
-				{"notional ≤ per-order cap", USD(r.Notional), orderOK},
-				{"rolling 24h after ≤ daily cap", USD(r.CapAfter), r.CapAfter <= lim.Daily},
+			if lim.Known {
+				st.Checks = []Check{
+					{"notional ≤ per-order cap", USD(r.Notional), r.Notional <= lim.PerOrder},
+					{"rolling 24h after ≤ daily cap", USD(r.CapAfter), r.CapAfter <= lim.Daily},
+				}
 			}
-			if r.Outcome == tickerdata.Cap || r.Outcome == tickerdata.Kill {
+			if r.Outcome == tickerdata.Cap || r.Outcome == tickerdata.Kill || r.Outcome == tickerdata.Arm {
 				st.Reason = ReasonText(r)
 			}
 		case 3:
@@ -161,6 +174,8 @@ func outcomeOptions() []Opt {
 		{"cap", "Blocked · cap"},
 		{"kill", "Blocked · kill"},
 		{"judge", "Blocked · judge"},
+		{"arm", "Blocked · arm"},
+		{"engine", "Engine error"},
 		{"venue", "Venue rejected"},
 	}
 }
@@ -173,6 +188,8 @@ func chipOptions() []Opt {
 		{"cap", "Cap"},
 		{"kill", "Kill"},
 		{"judge", "Judge"},
+		{"arm", "Arm"},
+		{"engine", "Engine"},
 		{"venue", "Venue"},
 	}
 }
