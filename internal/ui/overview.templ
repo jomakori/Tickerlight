@@ -16,6 +16,7 @@ templ Overview(d OverviewData) {
 				<h2>
 					Realized P&amp;L <span class="nd">· { strconv.Itoa(len(d.Rows)) } attempts · { d.Range.Label() }</span>
 				</h2>
+				@AsOfNote(d.View)
 				<div class="seg" role="group" aria-label="Time range">
 					for _, opt := range rangeOptions() {
 						<a
@@ -33,10 +34,17 @@ templ Overview(d OverviewData) {
 			</div>
 			<div class="base">
 				<span class="num n56">{ USDSigned(d.Stats.Eq) }</span>
-				<span class={ "delta", templ.KV("neu", d.DayPnL <= 0) }>
-					{ USDSigned(d.DayPnL) }
-					<span class="lbl" style="font-size:10px">24h</span>
-				</span>
+				if d.DayFills == 0 {
+					<span class="delta neu">
+						no filled attempts in 24h
+						<span class="lbl" style="font-size:10px">24h P&L</span>
+					</span>
+				} else {
+					<span class={ "delta", templ.KV("neu", d.DayPnL <= 0) }>
+						{ USDSigned(d.DayPnL) }
+						<span class="lbl" style="font-size:10px">24h · { strconv.Itoa(d.DayFills) } fills</span>
+					</span>
+				}
 			</div>
 			<div class="chart-box" data-chart>@templ.Raw(EquityChart(d.Rows, d.AllLen))</div>
 			<div class="keys">
