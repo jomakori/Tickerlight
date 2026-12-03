@@ -24,19 +24,24 @@ type Config struct {
 	MinSetupScore    float64
 	MaxRisk          float64
 	JournalPath      string
+	// Quote guards.
+	MaxQuoteSpreadBPS float64 // reject quote when spread > this many bps (default 100)
+	MaxQuoteAgeSec    float64 // reject quote when LastUpdate older than this seconds (default 60)
 }
 
 // Defaults returns the production thresholds.
 func Defaults() Config {
 	return Config{
-		Interval:         15 * time.Minute,
-		Symbols:          []string{"AAPL", "MSFT", "SPY", "QQQ"},
-		PerOrderCapCents: 5000,
-		MaxQtyPerSymbol:  25,
-		MinProbability:   0.65,
-		MinSetupScore:    0.5,
-		MaxRisk:          0.35,
-		JournalPath:      "/data/decisions.jsonl",
+		Interval:          15 * time.Minute,
+		Symbols:           []string{"AAPL", "MSFT", "SPY", "QQQ"},
+		PerOrderCapCents:  5000,
+		MaxQtyPerSymbol:   25,
+		MinProbability:    0.65,
+		MinSetupScore:     0.5,
+		MaxRisk:           0.35,
+		JournalPath:       "/data/decisions.jsonl",
+		MaxQuoteSpreadBPS: defaultMaxQuoteSpreadBPS,
+		MaxQuoteAgeSec:    defaultMaxQuoteAgeSec,
 	}
 }
 
@@ -155,6 +160,11 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 	start := d.now()
 	e := Entry{Time: start.UTC().Format(time.RFC3339)}
 
+	if !MarketSession(start) {
+		e.Gate.Reason = ReasonMarketClosed
+		return d.finish(e, start)
+	}
+
 	arm, err := d.Engine.ArmState(ctx)
 	if err != nil {
 		e.Gate.Reason = ReasonJevError
@@ -196,6 +206,12 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 	quote, err := d.Engine.Quote(ctx, symbol)
 	if err != nil {
 		e.Error = "quote: " + err.Error()
+		return d.finish(e, start)
+	}
+	if reason := QuoteGuard(quote, d.now(), d.Cfg); reason != "" {
+		// Skipped before the judge: no Jev record, no order, no verdict row.
+		e.Quote = &QuoteRecord{Last: quote.Last, PrevClose: quote.PrevClose}
+		e.Gate.Reason = reason
 		return d.finish(e, start)
 	}
 	change := 0.0
