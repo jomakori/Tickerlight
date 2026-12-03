@@ -287,7 +287,7 @@ func parseFilter(r *http.Request) tickerdata.Filter {
 
 func knownOutcome(v string) bool {
 	switch v {
-	case "all", "filled", "cap", "kill", "judge", "venue", "blocked":
+	case "all", "filled", "cap", "kill", "judge", "arm", "engine", "venue", "blocked":
 		return true
 	}
 	return false

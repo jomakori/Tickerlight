@@ -23,6 +23,12 @@ const (
 	Kill   Outcome = "kill"
 	Judge  Outcome = "judge"
 	Venue  Outcome = "venue"
+	// Arm is a refusal at the arming gate: the engine was not armed, so the
+	// attempt never reached the judge or the caps.
+	Arm Outcome = "arm"
+	// Engine is a failure inside the engine (the Jev call or another engine
+	// step), which is neither a policy refusal nor a venue answer.
+	Engine Outcome = "engine"
 )
 
 // Kind classifies an outcome for styling and semantics: ok = fill,
@@ -53,6 +59,8 @@ var Outcomes = map[Outcome]OutcomeMeta{
 	Kill:   {Label: "BLOCKED · KILL", Kind: KindBlk, Icon: "slash", Stop: 2},
 	Judge:  {Label: "BLOCKED · JUDGE", Kind: KindBlk, Icon: "slash", Stop: 1},
 	Venue:  {Label: "VENUE REJECTED", Kind: KindBad, Icon: "bang", Stop: 3},
+	Arm:    {Label: "BLOCKED · ARM", Kind: KindBlk, Icon: "slash", Stop: 2},
+	Engine: {Label: "BLOCKED · ENGINE", Kind: KindBlk, Icon: "bang", Stop: 1},
 }
 
 // Stages are the four chain stages every attempt walks, in order.
@@ -118,6 +126,11 @@ type Attempt struct {
 	Armed      bool
 	DispatchID string
 	Fill       *float64
+	// Stages lists the chain stages the journal actually recorded for this
+	// attempt, in chain order ("intent", "judge", "gate", "venue"). Empty
+	// means no stage list was read — the sample fixture, whose rows walk the
+	// full chain — so the detail panel shows every stage.
+	Stages []string
 }
 
 // Score returns the judge's stated probability for the attempt. ok is false
@@ -134,7 +147,7 @@ func (a Attempt) Score() (float64, bool) {
 // as not closed rather than being counted as a trade.
 func (a Attempt) Closed() bool {
 	switch a.Outcome {
-	case Filled, Cap, Kill, Judge, Venue:
+	case Filled, Cap, Kill, Judge, Venue, Arm, Engine:
 		return true
 	}
 	return false

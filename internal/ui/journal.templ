@@ -174,7 +174,7 @@ templ AttemptDetail(d JournalData) {
 	</div>
 
 	<ol class="chain">
-		for i, st := range StagesOf(*d.Selected) {
+		for i, st := range StagesOf(*d.Selected, d.PolicyLimits()) {
 			<li class={ "stage", st.Class }>
 				<span class="dot">{ strconv.Itoa(i + 1) }</span>
 				<div>

@@ -117,7 +117,7 @@ func TestMap_OutcomeMapping(t *testing.T) {
 		want tickerdata.Outcome
 	}{
 		{"kill switch", rec(1, stageGate, outcomeBlocked, "halted_by_kill_switch"), tickerdata.Kill},
-		{"not armed", rec(2, stageGate, outcomeBlocked, "not_armed_missing_file"), tickerdata.Cap},
+		{"not armed", rec(2, stageGate, outcomeBlocked, "not_armed_missing_file"), tickerdata.Arm},
 		{"cap", rec(3, stageGate, outcomeBlocked, "position_size_cap_exceeded"), tickerdata.Cap},
 		{"judge", rec(4, stageJudge, outcomeBlocked, "judge_below_threshold"), tickerdata.Judge},
 		{"venue reject", rec(5, stageVenue, "failed", "insufficient_buying_power"), tickerdata.Venue},
@@ -276,5 +276,32 @@ func TestMap_GateOutcomeKeepsJudgeScore(t *testing.T) {
 	}
 	if got, ok := row.Score(); !ok || got != 0.77 {
 		t.Fatalf("score = %v (recorded %v), want 0.77", got, ok)
+	}
+}
+
+// TestMap_KeepsTheReasonCategory is defect 1 at the source: a blocked attempt
+// carries the gate that refused it, not a blanket CAP verdict, and the raw code
+// survives for the operator.
+func TestMap_KeepsTheReasonCategory(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		want   tickerdata.Outcome
+	}{
+		{"not_armed_insecure_permissions", tickerdata.Arm},
+		{"not_armed_missing_file", tickerdata.Arm},
+		{"judge_below_threshold", tickerdata.Judge},
+		{"jev_error", tickerdata.Engine},
+		{"size_cap_exceeded", tickerdata.Cap},
+	} {
+		rows := Map([]Record{{AttemptID: 1, Stage: "gate", Outcome: "blocked", ReasonCode: tc.reason, Timestamp: tickerdata.SampleNow}})
+		if len(rows) != 1 {
+			t.Fatalf("%s: Map kept %d rows, want 1", tc.reason, len(rows))
+		}
+		if rows[0].Outcome != tc.want {
+			t.Errorf("Map(%s).Outcome = %v, want %v", tc.reason, rows[0].Outcome, tc.want)
+		}
+		if !strings.Contains(rows[0].Detail, tc.reason) {
+			t.Errorf("Map(%s).Detail = %q, want the raw reason code", tc.reason, rows[0].Detail)
+		}
 	}
 }

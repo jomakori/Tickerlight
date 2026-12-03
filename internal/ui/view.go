@@ -103,7 +103,10 @@ type CalibrationData struct {
 	Sample  int
 	Wins    int
 	MeetsN  int
-	MinN    int
+	// Lim carries the floor in force, or an unknown floor when the engine
+	// snapshot was not readable: the panel then says so instead of judging
+	// buckets against a number nobody set.
+	Lim EngineLimits
 	// Excluded is the number of closed attempts left out of the buckets
 	// because the journal recorded no judge score for them.
 	Excluded int
@@ -126,11 +129,13 @@ func (v View) Calibration() CalibrationData {
 		buckets = tickerdata.CalEmpty()
 	}
 	rows := make([]CalRow, 0, len(buckets))
+	lim := v.PolicyLimits()
 	var n, wins, meets int
 	for i, b := range buckets {
 		n += b.N
 		wins += b.Wins
-		if b.N >= v.Limits.MinN {
+		underFloor := lim.Floor > 0 && b.N < lim.Floor
+		if !underFloor {
 			meets++
 		}
 		stated := b.Midpoint(i)
@@ -145,7 +150,7 @@ func (v View) Calibration() CalibrationData {
 			Stated: stated,
 			Rate:   rate,
 			Delta:  rate - stated,
-			Low:    b.N < v.Limits.MinN,
+			Low:    lim.Floor > 0 && b.N < lim.Floor,
 		})
 	}
 	return CalibrationData{
@@ -155,7 +160,7 @@ func (v View) Calibration() CalibrationData {
 		Sample:   n,
 		Wins:     wins,
 		MeetsN:   meets,
-		MinN:     v.Limits.MinN,
+		Lim:      lim,
 		Excluded: cal.Excluded,
 		Empty:    empty,
 	}
@@ -173,6 +178,9 @@ type RiskData struct {
 	Kills     int
 	Blocks    int
 	VenueFail int
+	// Lim is the policy the engine reports enforcing, so the risk panel never
+	// prints a cap or threshold that is not in force.
+	Lim EngineLimits
 }
 
 // RiskState prepares the Risk state panel. Its dispatched total and utilisation
@@ -227,6 +235,7 @@ func (v View) RiskState() RiskData {
 		Kills:     kills,
 		Blocks:    blocks,
 		VenueFail: venueFail,
+		Lim:       v.PolicyLimits(),
 	}
 }
 

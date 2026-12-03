@@ -254,7 +254,7 @@ func TestChartsRenderSVGOrExplainTheGap(t *testing.T) {
 	if empty := EquityChart(nil, 0); !strings.Contains(strings.ToLower(empty), "no") {
 		t.Errorf("empty equity chart should explain itself, got %q", empty)
 	}
-	cal := CalibrationChart(tickerdata.CalSample(), tickerdata.DefaultLimits())
+	cal := CalibrationChart(tickerdata.CalSample(), EngineLimits{Known: true, PerOrder: 50, Daily: 150, JudgeMin: 0.5, Floor: 20})
 	if !strings.Contains(cal, "<svg") {
 		t.Error("calibration chart produced no SVG")
 	}

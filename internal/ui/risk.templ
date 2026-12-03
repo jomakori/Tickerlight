@@ -72,15 +72,19 @@ templ Risk(d RiskData) {
 }
 
 func riskChecks(d RiskData) []Check {
-	caps := d.Caps()
-	withinDaily := d.Used <= caps.Daily
-	withinDD := d.Drawdown < d.Limits.Drawdown
-	return []Check{
-		{"rolling 24h within daily cap", USD(d.Used) + " of " + USD(caps.Daily), withinDaily},
-		{"drawdown within limit", USD(d.Drawdown) + " of " + USD(d.Limits.Drawdown), withinDD},
-		{"judge score above threshold", Pct(d.MeanP, 0) + " ≥ " + Pct(d.Limits.JudgeMin, 0), d.MeanP >= d.Limits.JudgeMin},
-		{"calibration sample above floor", strconv.Itoa(d.CalN) + " ≥ " + strconv.Itoa(d.Limits.MinN), d.CalN >= d.Limits.MinN},
-		{"symbol allowlisted", strconv.Itoa(len(tickerdata.Symbols(d.Rows))) + " symbols", true},
-		{"arming flag set", boolWord(d.Armed()), d.Armed()},
+	checks := make([]Check, 0, 5)
+	if d.Lim.Known {
+		checks = append(checks, Check{"rolling 24h within daily cap", USD(d.Used) + " of " + d.Lim.DailyText(), d.Used <= d.Lim.Daily})
 	}
+	if d.Lim.JudgeMin > 0 {
+		checks = append(checks, Check{"judge score above threshold", Pct(d.MeanP, 0) + " ≥ " + d.Lim.JudgeText(), d.MeanP >= d.Lim.JudgeMin})
+	}
+	if d.Lim.Floor > 0 {
+		checks = append(checks, Check{"calibration sample above floor", strconv.Itoa(d.CalN) + " ≥ " + d.Lim.FloorText(), d.CalN >= d.Lim.Floor})
+	}
+	checks = append(checks,
+		Check{"symbol allowlisted", strconv.Itoa(len(tickerdata.Symbols(d.Rows))) + " symbols", true},
+		Check{"arming flag set", boolWord(d.Armed()), d.Armed()},
+	)
+	return checks
 }
