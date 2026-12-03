@@ -26,21 +26,27 @@ templ Decisions(d DecisionsData) {
 					<span class="n32">{ strconv.Itoa(d.TicksToday) }</span>
 				</div>
 				<div class="tile">
-					<span class="lbl">Executed</span>
+					<span class="lbl">Executed · all time</span>
 					<span class="n32">{ strconv.Itoa(d.Executed) }</span>
 				</div>
 				<div class="tile">
-					<span class="lbl">Held</span>
-					<span class="n32">{ strconv.Itoa(heldTotal(d)) }</span>
+					<span class="lbl">Held · all time</span>
+					<span class="n32">{ strconv.Itoa(d.HeldCount) }</span>
 				</div>
 				<div class="tile">
-					<span class="lbl">Jev latency p50</span>
+					<span class="lbl">Refused at gate · all time</span>
+					<span class="n32">{ strconv.Itoa(d.RefusedAtGate) }</span>
+				</div>
+				<div class="tile">
+					<span class="lbl">Jev latency p50 · { strconv.Itoa(d.LatencyN) } scored</span>
 					<span class="n32">{ strconv.FormatInt(d.P50LatencyMS, 10) }<span class="dim">ms</span></span>
+					<span class="dim">max { strconv.FormatInt(d.LatencyMaxMS, 10) }ms</span>
 				</div>
 			</div>
 			<div class="card">
 				<div class="row">
 					<h2>Decisions</h2>
+					@AsOfNote(d.View)
 					<span class="tx2">{ strconv.Itoa(len(d.Rows)) } recorded</span>
 				</div>
 				if len(d.Held) > 0 {
@@ -98,18 +104,6 @@ templ verdict(e decisionsread.Entry) {
 	} else {
 		<span class="bd neu">—</span>
 	}
-}
-
-// heldTotal counts decisions held on purpose, so the strip never adds an error
-// to a gate refusal.
-func heldTotal(d DecisionsData) int {
-	n := 0
-	for _, h := range d.Held {
-		if h.Reason != "error" {
-			n += h.Count
-		}
-	}
-	return n
 }
 
 func symbolOrDash(e decisionsread.Entry) string {

@@ -9,12 +9,16 @@ import (
 // OverviewData is the prepared Overview panel state.
 type OverviewData struct {
 	View
-	Rows    []tickerdata.Attempt
-	Stats   tickerdata.Stats
-	Used    float64
-	DayPnL  float64
-	Blocked int
-	AllLen  int
+	Rows   []tickerdata.Attempt
+	Stats  tickerdata.Stats
+	Used   float64
+	DayPnL float64
+	// DayFills counts the filled attempts with real size behind the day figure.
+	// Zero means the day has no fills to average, which is not the same as a
+	// flat day and must not read as $0.00.
+	DayFills int
+	Blocked  int
+	AllLen   int
 }
 
 // Overview prepares the Overview panel.
@@ -22,9 +26,14 @@ func (v View) Overview() OverviewData {
 	rows := v.InRange()
 	st := tickerdata.StatsFor(rows)
 	var day float64
+	dayFills := 0
 	for _, r := range v.Rows {
-		if r.Outcome == tickerdata.Filled && !r.TS.After(v.Now) && v.Now.Sub(r.TS) <= 24*time.Hour {
+		if r.Outcome != tickerdata.Filled || !r.HasSize() {
+			continue
+		}
+		if !r.TS.After(v.Now) && v.Now.Sub(r.TS) <= 24*time.Hour {
 			day += r.PnL
+			dayFills++
 		}
 	}
 	blocked := 0
@@ -34,13 +43,14 @@ func (v View) Overview() OverviewData {
 		}
 	}
 	return OverviewData{
-		View:    v,
-		Rows:    rows,
-		Stats:   st,
-		Used:    v.RollingUsed(),
-		DayPnL:  day,
-		Blocked: blocked,
-		AllLen:  len(v.Rows),
+		View:     v,
+		Rows:     rows,
+		Stats:    st,
+		Used:     v.RollingUsed(),
+		DayPnL:   day,
+		DayFills: dayFills,
+		Blocked:  blocked,
+		AllLen:   len(v.Rows),
 	}
 }
 

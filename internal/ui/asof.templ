@@ -1,0 +1,7 @@
+package ui
+
+// AsOfNote stamps a panel with the age of the engine snapshot it was drawn
+// from, and says stale past a day instead of passing an old picture off as now.
+templ AsOfNote(v View) {
+	<span class={ "tx2", templ.KV("warn", v.AsOfStale()) }>{ v.AsOfLabel() }</span>
+}

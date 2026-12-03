@@ -52,7 +52,7 @@ func TestDecisionsPageSummary(t *testing.T) {
 				{Reason: "low_setup_score", Count: 2},
 				{Reason: "high_risk", Count: 1},
 			},
-			wantP50: 110,
+			wantP50: 100,
 		},
 		{
 			name: "yesterday is not today",
