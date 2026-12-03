@@ -183,6 +183,9 @@ type Quote struct {
 	// PrevClose is always zero: the engine's quote tool does not report
 	// one. ChangePct in the journal is therefore always zero too.
 	PrevClose float64
+	// LastUpdate is the venue's stamp for this quote; empty or unparsable
+	// means unverifiable, which QuoteGuard rejects rather than trusts.
+	LastUpdate string
 }
 
 // Quote reads the engine's quote tool for symbol.
@@ -194,13 +197,25 @@ func (c *EngineClient) Quote(ctx context.Context, symbol string) (Quote, error) 
 	if isErr {
 		return Quote{}, fmt.Errorf("decider: quote: %s", text)
 	}
-	fields := parseFields(text)
-	bid, berr := strconv.ParseFloat(fields["bid"], 64)
-	ask, aerr := strconv.ParseFloat(fields["ask"], 64)
+	quoteFields := parseFields(text)
+	bid, berr := strconv.ParseFloat(quoteFields["bid"], 64)
+	task, aerr := strconv.ParseFloat(quoteFields["ask"], 64)
 	if berr != nil || aerr != nil {
 		return Quote{}, fmt.Errorf("decider: quote: unparsable bid/ask in %q", text)
 	}
-	return Quote{Symbol: symbol, Bid: bid, Ask: ask, Last: (bid + ask) / 2}, nil
+	// This engine reports the quote time as ts=; last_update is accepted too.
+	lastUpdate := quoteFields["last_update"]
+	if lastUpdate == "" {
+		lastUpdate = quoteFields["ts"]
+	}
+	return Quote{
+		Symbol:     symbol,
+		Bid:        bid,
+		Ask:        task,
+		Last:       (bid + task) / 2,
+		PrevClose:  0,
+		LastUpdate: lastUpdate,
+	}, nil
 }
 
 // PlaceOrderRequest is the broker-agnostic shape of a place_order call.

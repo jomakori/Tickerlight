@@ -33,6 +33,12 @@ func main() {
 	if v, ok := envInt("TRADING_MCP_PER_ORDER_CAP_CENTS"); ok {
 		cfg.PerOrderCapCents = v
 	}
+	if v, ok := envFloat("TICKERLIGHT_MAX_QUOTE_SPREAD_BPS"); ok {
+		cfg.MaxQuoteSpreadBPS = v
+	}
+	if v := envDuration("TICKERLIGHT_MAX_QUOTE_AGE", 0); v > 0 {
+		cfg.MaxQuoteAgeSec = v.Seconds()
+	}
 	if v, ok := envFloat("TRADING_MCP_MAX_QTY_PER_SYMBOL"); ok {
 		cfg.MaxQtyPerSymbol = v
 	}
@@ -57,7 +63,7 @@ func main() {
 	defer stop()
 
 	run := func() {
-		if !decider.MarketOpen(time.Now()) {
+		if !decider.MarketSession(time.Now()) {
 			log.Printf("decider: market closed, skipping tick")
 			return
 		}
