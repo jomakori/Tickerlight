@@ -26,8 +26,7 @@ templ Risk(d RiskData) {
 				<div class="kv2">
 					<div><span class="lbl">Daily cap</span><b class="mono">{ USD(d.Caps().Daily) }</b></div>
 					<div><span class="lbl">Per-order cap</span><b class="mono">{ USD(d.Caps().PerOrder) }</b></div>
-					<div><span class="lbl">Drawdown limit</span><b class="mono">{ USD(d.Limits.Drawdown) }</b></div>
-					<div><span class="lbl">Judge threshold</span><b class="mono">{ Pct(d.Limits.JudgeMin, 0) }</b></div>
+					<div><span class="lbl">Judge threshold</span><b class="mono">{ d.Lim.JudgeText() }</b></div>
 				</div>
 			</div>
 			<div class="gate-row">
@@ -64,9 +63,9 @@ templ Risk(d RiskData) {
 		<div class="card c12">
 			<h2>What this console is</h2>
 			<p class="tx2" style="margin:0">
-				A read-only view over a sample ledger. Every number on every page is server-rendered from local fixtures;
-				the browser makes no calls to a trading venue, a broker, or a market-data API. There is no order path in this binary —
-				the handlers only serve HTML and embedded static assets.
+				A read-only view. Limits come from the engine's own status snapshot, the journal from the attempt records on disk;
+				the browser makes no calls to a trading venue, a broker, or a market-data API. There is no order path in this binary
+				beyond arm, disarm and kill — the handlers only serve HTML and embedded static assets.
 			</p>
 		</div>
 	</section>
