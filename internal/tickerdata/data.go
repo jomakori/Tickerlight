@@ -264,6 +264,13 @@ type Stats struct {
 	Total  int
 }
 
+// HasSize reports whether an attempt carries real size: a notional, or the
+// quantity and price it was built from. A zero-size fill is not a trade and must
+// not move a P&L figure.
+func (r Attempt) HasSize() bool {
+	return r.Notional > 0 || (r.Qty > 0 && r.Px > 0)
+}
+
 // StatsFor aggregates filled P&L, win rate inputs, fees and drawdown.
 func StatsFor(rows []Attempt) Stats {
 	s := Stats{Counts: Counts{}}

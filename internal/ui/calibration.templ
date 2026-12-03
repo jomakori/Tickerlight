@@ -10,6 +10,7 @@ templ Calibration(d CalibrationData) {
 		<div class="card c12">
 			<div class="row">
 				<h2>Calibration <span class="nd">· judge ≥ { d.Lim.JudgeText() } · minimum n { d.Lim.FloorText() }</span></h2>
+				@AsOfNote(d.View)
 				<span class="tx2">{ strconv.Itoa(d.Sample) } scored attempts · { strconv.Itoa(d.Excluded) } excluded (no score) · { strconv.Itoa(d.MeetsN) } of { strconv.Itoa(len(d.Rows)) } buckets meet the floor</span>
 			</div>
 			if d.Empty {

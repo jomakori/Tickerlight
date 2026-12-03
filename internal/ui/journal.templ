@@ -12,6 +12,7 @@ templ Journal(d JournalData) {
 		<div class="card">
 			<div class="row">
 				<h2>Attempt journal</h2>
+				@AsOfNote(d.View)
 				<span class="tx2">{ strconv.Itoa(len(d.Rows)) } of { strconv.Itoa(d.Total) } attempts</span>
 			</div>
 			<form

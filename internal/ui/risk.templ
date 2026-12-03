@@ -13,7 +13,8 @@ templ Risk(d RiskData) {
 		<div class="card c8">
 			<div class="row">
 				<h2>Risk state</h2>
-				<span class="tx2">sample ledger · paper account</span>
+				<span class="tx2">{ d.FundingNote() }</span>
+				@AsOfNote(d.View)
 			</div>
 			<div class="gate-row">
 				<span class="lbl">Rolling 24h dispatched</span>
