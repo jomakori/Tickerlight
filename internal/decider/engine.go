@@ -180,8 +180,9 @@ type Quote struct {
 	// top-of-book bid/ask only, no last-trade price, so this is the best
 	// available stand-in and what sizing.go sizes against.
 	Last float64
-	// PrevClose is always zero: the engine's quote tool does not report
-	// one. ChangePct in the journal is therefore always zero too.
+	// PrevClose is the previous session's close as the venue reported it,
+	// or zero when the engine could not carry one (older engine builds
+	// never did, so the journal's change_pct stays zero there).
 	PrevClose float64
 }
 
@@ -200,7 +201,8 @@ func (c *EngineClient) Quote(ctx context.Context, symbol string) (Quote, error) 
 	if berr != nil || aerr != nil {
 		return Quote{}, fmt.Errorf("decider: quote: unparsable bid/ask in %q", text)
 	}
-	return Quote{Symbol: symbol, Bid: bid, Ask: ask, Last: (bid + ask) / 2}, nil
+	prev, _ := strconv.ParseFloat(fields["prev_close"], 64)
+	return Quote{Symbol: symbol, Bid: bid, Ask: ask, Last: (bid + ask) / 2, PrevClose: prev}, nil
 }
 
 // PlaceOrderRequest is the broker-agnostic shape of a place_order call.
