@@ -10,9 +10,19 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"time"
+
+	"github.com/jomakori/tickerlight/internal/calibration"
+	"github.com/jomakori/tickerlight/internal/exits"
+	"github.com/jomakori/tickerlight/internal/marketdata"
+	"github.com/jomakori/tickerlight/internal/montecarlo"
 )
+
+// minCalibrationSamples is the fewest usable journal samples EvaluateWith
+// trusts before it switches from the absolute floor to the calibrated bar.
+const minCalibrationSamples = 50
 
 // Config is the decider's whole runtime configuration.
 type Config struct {
@@ -20,23 +30,36 @@ type Config struct {
 	Symbols          []string
 	PerOrderCapCents int64
 	MaxQtyPerSymbol  float64
-	MinProbability   float64
-	MinSetupScore    float64
-	MaxRisk          float64
-	JournalPath      string
+	// MinProbability is the absolute floor on P(choice): a hard backstop,
+	// not a target. EvaluateWith prefers the calibrated percentile bar
+	// over this once the journal has enough history.
+	MinProbability float64
+	// MinProbabilityPercentile is the percentile of recent P(choice)
+	// samples EvaluateWith calibrates the confidence arm to.
+	MinProbabilityPercentile float64
+	MinSetupScore            float64
+	MaxRisk                  float64
+	JournalPath              string
+	// MCMinPWin and MCMinEV gate the pre-trade Monte Carlo check: a buy
+	// whose simulated win rate or expected value falls short is refused.
+	MCMinPWin float64
+	MCMinEV   float64
 }
 
 // Defaults returns the production thresholds.
 func Defaults() Config {
 	return Config{
-		Interval:         15 * time.Minute,
-		Symbols:          []string{"AAPL", "MSFT", "SPY", "QQQ"},
-		PerOrderCapCents: 5000,
-		MaxQtyPerSymbol:  25,
-		MinProbability:   0.65,
-		MinSetupScore:    0.5,
-		MaxRisk:          0.35,
-		JournalPath:      "/data/decisions.jsonl",
+		Interval:                 15 * time.Minute,
+		Symbols:                  []string{"AAPL", "MSFT", "SPY", "QQQ"},
+		PerOrderCapCents:         5000,
+		MaxQtyPerSymbol:          25,
+		MinProbability:           0.52,
+		MinProbabilityPercentile: 0.90,
+		MinSetupScore:            0.5,
+		MaxRisk:                  0.35,
+		JournalPath:              "/data/decisions.jsonl",
+		MCMinPWin:                0.55,
+		MCMinEV:                  0.0,
 	}
 }
 
@@ -53,11 +76,14 @@ type Engine interface {
 
 // Gate is the verdict on one Jev answer.
 type Gate struct {
-	Passed bool   `json:"passed"`
-	Reason string `json:"reason,omitempty"`
+	Passed              bool    `json:"passed"`
+	Reason              string  `json:"reason,omitempty"`
+	PercentileThreshold float64 `json:"percentile_threshold,omitempty"`
 }
 
-// Evaluate applies the four confidence conditions in order.
+// Evaluate applies the four confidence conditions in order, using the
+// absolute floor alone. It keeps its signature and behaviour so existing
+// tests stay meaningful; Tick uses EvaluateWith instead.
 func Evaluate(a Answer, cfg Config) Gate {
 	switch {
 	case a.Choice != "buy" && a.Choice != "sell":
@@ -70,6 +96,28 @@ func Evaluate(a Answer, cfg Config) Gate {
 		return Gate{Reason: ReasonHighRisk}
 	}
 	return Gate{Passed: true}
+}
+
+// EvaluateWith applies the same four conditions in the same order as
+// Evaluate, except the probability arm uses th.Effective (the calibrated
+// bar) once the journal has enough history, and cfg.MinProbability (the
+// absolute floor) otherwise.
+func EvaluateWith(a Answer, cfg Config, th calibration.Thresholds) Gate {
+	bar := cfg.MinProbability
+	if th.Samples >= minCalibrationSamples {
+		bar = th.Effective
+	}
+	switch {
+	case a.Choice != "buy" && a.Choice != "sell":
+		return Gate{Reason: ReasonHold, PercentileThreshold: bar}
+	case a.Probabilities[a.Choice] < bar:
+		return Gate{Reason: ReasonLowConfidence, PercentileThreshold: bar}
+	case a.Score < cfg.MinSetupScore:
+		return Gate{Reason: ReasonLowSetupScore, PercentileThreshold: bar}
+	case a.Noul >= cfg.MaxRisk:
+		return Gate{Reason: ReasonHighRisk, PercentileThreshold: bar}
+	}
+	return Gate{Passed: true, PercentileThreshold: bar}
 }
 
 // Size returns the fixed-notional quantity for price. Eight decimals so
@@ -87,14 +135,32 @@ func Size(price float64, cfg Config) (float64, bool) {
 
 // Entry is one journal line.
 type Entry struct {
-	Time      string       `json:"ts"`
-	Symbol    string       `json:"symbol,omitempty"`
-	Quote     *QuoteRecord `json:"quote,omitempty"`
-	Jev       *JevRecord   `json:"jev,omitempty"`
-	Gate      Gate         `json:"gate"`
-	Order     *OrderRecord `json:"order,omitempty"`
-	LatencyMS int64        `json:"latency_ms"`
-	Error     string       `json:"error,omitempty"`
+	Time      string          `json:"ts"`
+	Symbol    string          `json:"symbol,omitempty"`
+	Quote     *QuoteRecord    `json:"quote,omitempty"`
+	Jev       *JevRecord      `json:"jev,omitempty"`
+	Gate      Gate            `json:"gate"`
+	Order     *OrderRecord    `json:"order,omitempty"`
+	ExitPlan  *ExitPlanRecord `json:"exit_plan,omitempty"`
+	MC        *MCRecord       `json:"mc,omitempty"`
+	LatencyMS int64           `json:"latency_ms"`
+	Error     string          `json:"error,omitempty"`
+}
+
+// ExitPlanRecord is the exit-plan portion of a buy's journal line.
+type ExitPlanRecord struct {
+	Stop   float64 `json:"stop"`
+	Target float64 `json:"target"`
+	ATR    float64 `json:"atr"`
+}
+
+// MCRecord is the Monte Carlo pre-trade gate's portion of a buy's
+// journal line.
+type MCRecord struct {
+	PWin  float64 `json:"p_win"`
+	EV    float64 `json:"ev"`
+	P95DD float64 `json:"p95_dd"`
+	Paths int     `json:"paths"`
 }
 
 // QuoteRecord is the quote portion of a journal line.
@@ -129,15 +195,51 @@ type Decider struct {
 	Cfg    Config
 	Engine Engine
 	Jev    Caller
-	Now    func() time.Time
-	next   int
+	// Bars fetches daily bars for a symbol. Production wiring leaves this
+	// nil and gets marketdata.Daily over marketDataClient; tests inject a
+	// fake so no test in this package touches the network.
+	Bars BarsFunc
+	// IntradayBars fetches the 15-minute bars the Monte Carlo gate samples
+	// returns from. Production wiring leaves this nil and gets
+	// marketdata.Intraday over marketDataClient; tests inject a fake.
+	IntradayBars BarsFunc
+	Now          func() time.Time
+	next         int
 }
+
+// BarsFunc fetches bars (daily or intraday) for a symbol.
+type BarsFunc func(ctx context.Context, symbol string) ([]marketdata.Bar, error)
+
+// defaultExitParams are the ATR period and stop/target multiples every
+// buy's exit plan is derived from.
+var defaultExitParams = exits.Params{ATRPeriod: 14, StopATR: 2.0, TargetATR: 4.0}
+
+// marketDataClient is the HTTP client marketdata fetches use, per its own
+// 5s timeout contract.
+var marketDataClient = &http.Client{Timeout: 5 * time.Second}
 
 func (d *Decider) now() time.Time {
 	if d.Now != nil {
 		return d.Now()
 	}
 	return time.Now()
+}
+
+// bars fetches the daily bars for symbol, via d.Bars when set.
+func (d *Decider) bars(ctx context.Context, symbol string) ([]marketdata.Bar, error) {
+	if d.Bars != nil {
+		return d.Bars(ctx, symbol)
+	}
+	return marketdata.Daily(ctx, marketDataClient, symbol, defaultExitParams.ATRPeriod+1)
+}
+
+// intradayBars fetches the 15-minute bars the Monte Carlo gate samples
+// returns from, via d.IntradayBars when set.
+func (d *Decider) intradayBars(ctx context.Context, symbol string) ([]marketdata.Bar, error) {
+	if d.IntradayBars != nil {
+		return d.IntradayBars(ctx, symbol)
+	}
+	return marketdata.Intraday(ctx, marketDataClient, symbol, "15m", 30*26)
 }
 
 // NextSymbol returns the symbol for this tick and advances the rotation.
@@ -154,6 +256,8 @@ func (d *Decider) NextSymbol() string {
 func (d *Decider) Tick(ctx context.Context) Entry {
 	start := d.now()
 	e := Entry{Time: start.UTC().Format(time.RFC3339)}
+
+	d.Supervise(ctx)
 
 	arm, err := d.Engine.ArmState(ctx)
 	if err != nil {
@@ -236,7 +340,18 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 		Noul:          answer.Noul,
 	}
 
-	if gate := Evaluate(answer, d.Cfg); !gate.Passed {
+	th, err := calibration.FromJournal(d.Cfg.JournalPath, d.Cfg.MinProbabilityPercentile, 200)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "decider: calibration %s: %v\n", d.Cfg.JournalPath, err)
+		th = calibration.Thresholds{}
+	}
+	// Effective is max(floor, percentile): the floor stays a hard backstop.
+	th.Floor = d.Cfg.MinProbability
+	th.Effective = th.Floor
+	if th.Samples >= minCalibrationSamples && th.Percentile > th.Floor {
+		th.Effective = th.Percentile
+	}
+	if gate := EvaluateWith(answer, d.Cfg, th); !gate.Passed {
 		e.Gate = gate
 		return d.finish(e, start)
 	}
@@ -245,6 +360,45 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 	if !ok {
 		e.Gate = Gate{Reason: ReasonSizeInvalid}
 		return d.finish(e, start)
+	}
+
+	if answer.Choice == "buy" {
+		bars, err := d.bars(ctx, symbol)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonNoExitPlan}
+			e.Error = "bars: " + err.Error()
+			return d.finish(e, start)
+		}
+		plan, err := exits.PlanFor(bars, quote.Last, defaultExitParams)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonNoExitPlan}
+			e.Error = "exit_plan: " + err.Error()
+			return d.finish(e, start)
+		}
+		e.ExitPlan = &ExitPlanRecord{Stop: plan.Stop, Target: plan.Target, ATR: plan.ATR}
+
+		// Monte Carlo pre-trade gate: fail closed on any data or sim error.
+		mcBars, err := d.intradayBars(ctx, symbol)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonMonteCarlo}
+			e.Error = "montecarlo bars: " + err.Error()
+			return d.finish(e, start)
+		}
+		mcCfg := montecarlo.DefaultConfig()
+		mcCfg.MinPWin = d.Cfg.MCMinPWin
+		mcCfg.MinEV = d.Cfg.MCMinEV
+		mcCfg.Seed = montecarlo.SeedFor(symbol, start)
+		mc, err := montecarlo.Simulate(mcBars, plan, quote.Last, mcCfg)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonMonteCarlo}
+			e.Error = "montecarlo: " + err.Error()
+			return d.finish(e, start)
+		}
+		e.MC = &MCRecord{PWin: mc.PWin, EV: mc.EV, P95DD: mc.P95DD, Paths: mc.Paths}
+		if mc.PWin < mcCfg.MinPWin || mc.EV <= mcCfg.MinEV {
+			e.Gate = Gate{Reason: ReasonMonteCarlo}
+			return d.finish(e, start)
+		}
 	}
 
 	e.Order = &OrderRecord{Qty: qty, Status: "submitted"}
