@@ -19,14 +19,18 @@ import (
 )
 
 func main() {
-	interval := flag.Duration("interval", envDuration("DECIDER_INTERVAL", 15*time.Minute), "tick interval")
-	journal := flag.String("journal", envString("DECIDER_JOURNAL", "/data/decisions.jsonl"), "append-only decision journal")
+	cfg := decider.Defaults()
+	interval := flag.Duration("interval", envDuration("DECIDER_INTERVAL", cfg.Interval), "tick interval")
+	journal := flag.String("journal", envString("DECIDER_JOURNAL", cfg.JournalPath), "append-only decision journal")
 	once := flag.Bool("once", false, "run a single tick and exit")
+	minProbability := flag.Float64("min-probability", envFloatOr("TICKERLIGHT_MIN_PROBABILITY", cfg.MinProbability), "absolute floor on P(choice)")
+	minProbabilityPercentile := flag.Float64("min-probability-percentile", envFloatOr("TICKERLIGHT_MIN_PROBABILITY_PERCENTILE", cfg.MinProbabilityPercentile), "percentile of recent P(choice) the confidence gate calibrates to")
 	flag.Parse()
 
-	cfg := decider.Defaults()
 	cfg.Interval = *interval
 	cfg.JournalPath = *journal
+	cfg.MinProbability = *minProbability
+	cfg.MinProbabilityPercentile = *minProbabilityPercentile
 	if s := envString("DECIDER_SYMBOLS", ""); s != "" {
 		cfg.Symbols = splitList(s)
 	}
@@ -136,6 +140,13 @@ func envFloat(key string) (float64, bool) {
 		return 0, false
 	}
 	return f, true
+}
+
+func envFloatOr(key string, def float64) float64 {
+	if v, ok := envFloat(key); ok {
+		return v
+	}
+	return def
 }
 
 func splitList(s string) []string {

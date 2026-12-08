@@ -14,10 +14,15 @@ import (
 	"os"
 	"time"
 
+	"github.com/jomakori/tickerlight/internal/calibration"
 	"github.com/jomakori/tickerlight/internal/exits"
 	"github.com/jomakori/tickerlight/internal/marketdata"
 	"github.com/jomakori/tickerlight/internal/montecarlo"
 )
+
+// minCalibrationSamples is the fewest usable journal samples EvaluateWith
+// trusts before it switches from the absolute floor to the calibrated bar.
+const minCalibrationSamples = 50
 
 // Config is the decider's whole runtime configuration.
 type Config struct {
@@ -25,10 +30,16 @@ type Config struct {
 	Symbols          []string
 	PerOrderCapCents int64
 	MaxQtyPerSymbol  float64
-	MinProbability   float64
-	MinSetupScore    float64
-	MaxRisk          float64
-	JournalPath      string
+	// MinProbability is the absolute floor on P(choice): a hard backstop,
+	// not a target. EvaluateWith prefers the calibrated percentile bar
+	// over this once the journal has enough history.
+	MinProbability float64
+	// MinProbabilityPercentile is the percentile of recent P(choice)
+	// samples EvaluateWith calibrates the confidence arm to.
+	MinProbabilityPercentile float64
+	MinSetupScore            float64
+	MaxRisk                  float64
+	JournalPath              string
 	// MCMinPWin and MCMinEV gate the pre-trade Monte Carlo check: a buy
 	// whose simulated win rate or expected value falls short is refused.
 	MCMinPWin float64
@@ -38,16 +49,17 @@ type Config struct {
 // Defaults returns the production thresholds.
 func Defaults() Config {
 	return Config{
-		Interval:         15 * time.Minute,
-		Symbols:          []string{"AAPL", "MSFT", "SPY", "QQQ"},
-		PerOrderCapCents: 5000,
-		MaxQtyPerSymbol:  25,
-		MinProbability:   0.65,
-		MinSetupScore:    0.5,
-		MaxRisk:          0.35,
-		JournalPath:      "/data/decisions.jsonl",
-		MCMinPWin:        0.55,
-		MCMinEV:          0.0,
+		Interval:                 15 * time.Minute,
+		Symbols:                  []string{"AAPL", "MSFT", "SPY", "QQQ"},
+		PerOrderCapCents:         5000,
+		MaxQtyPerSymbol:          25,
+		MinProbability:           0.52,
+		MinProbabilityPercentile: 0.90,
+		MinSetupScore:            0.5,
+		MaxRisk:                  0.35,
+		JournalPath:              "/data/decisions.jsonl",
+		MCMinPWin:                0.55,
+		MCMinEV:                  0.0,
 	}
 }
 
@@ -64,11 +76,14 @@ type Engine interface {
 
 // Gate is the verdict on one Jev answer.
 type Gate struct {
-	Passed bool   `json:"passed"`
-	Reason string `json:"reason,omitempty"`
+	Passed              bool    `json:"passed"`
+	Reason              string  `json:"reason,omitempty"`
+	PercentileThreshold float64 `json:"percentile_threshold,omitempty"`
 }
 
-// Evaluate applies the four confidence conditions in order.
+// Evaluate applies the four confidence conditions in order, using the
+// absolute floor alone. It keeps its signature and behaviour so existing
+// tests stay meaningful; Tick uses EvaluateWith instead.
 func Evaluate(a Answer, cfg Config) Gate {
 	switch {
 	case a.Choice != "buy" && a.Choice != "sell":
@@ -81,6 +96,28 @@ func Evaluate(a Answer, cfg Config) Gate {
 		return Gate{Reason: ReasonHighRisk}
 	}
 	return Gate{Passed: true}
+}
+
+// EvaluateWith applies the same four conditions in the same order as
+// Evaluate, except the probability arm uses th.Effective (the calibrated
+// bar) once the journal has enough history, and cfg.MinProbability (the
+// absolute floor) otherwise.
+func EvaluateWith(a Answer, cfg Config, th calibration.Thresholds) Gate {
+	bar := cfg.MinProbability
+	if th.Samples >= minCalibrationSamples {
+		bar = th.Effective
+	}
+	switch {
+	case a.Choice != "buy" && a.Choice != "sell":
+		return Gate{Reason: ReasonHold, PercentileThreshold: bar}
+	case a.Probabilities[a.Choice] < bar:
+		return Gate{Reason: ReasonLowConfidence, PercentileThreshold: bar}
+	case a.Score < cfg.MinSetupScore:
+		return Gate{Reason: ReasonLowSetupScore, PercentileThreshold: bar}
+	case a.Noul >= cfg.MaxRisk:
+		return Gate{Reason: ReasonHighRisk, PercentileThreshold: bar}
+	}
+	return Gate{Passed: true, PercentileThreshold: bar}
 }
 
 // Size returns the fixed-notional quantity for price. Eight decimals so
@@ -303,7 +340,18 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 		Noul:          answer.Noul,
 	}
 
-	if gate := Evaluate(answer, d.Cfg); !gate.Passed {
+	th, err := calibration.FromJournal(d.Cfg.JournalPath, d.Cfg.MinProbabilityPercentile, 200)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "decider: calibration %s: %v\n", d.Cfg.JournalPath, err)
+		th = calibration.Thresholds{}
+	}
+	// Effective is max(floor, percentile): the floor stays a hard backstop.
+	th.Floor = d.Cfg.MinProbability
+	th.Effective = th.Floor
+	if th.Samples >= minCalibrationSamples && th.Percentile > th.Floor {
+		th.Effective = th.Percentile
+	}
+	if gate := EvaluateWith(answer, d.Cfg, th); !gate.Passed {
 		e.Gate = gate
 		return d.finish(e, start)
 	}
