@@ -30,6 +30,37 @@ var ErrNoBars = errors.New("marketdata: no bars")
 // userAgent is sent on every request this package makes.
 const userAgent = "Tickerlight/1.0"
 
+// chartBaseURL is the chart endpoint root; tests point it at an httptest
+// server so no test in this package touches the network.
+var chartBaseURL = "https://query1.finance.yahoo.com"
+
+// defaultRange is requested for an interval the ranges table does not
+// know.
+const defaultRange = "1mo"
+
+// ranges is the chart range requested per interval. Each entry is the
+// widest window Yahoo serves for that interval, so a caller asking for n
+// bars is not silently capped at a few sessions and then truncated.
+var ranges = map[string]string{
+	"1d":  "1mo", // daily bars: one month, the window Daily has always used
+	"1m":  "7d",  // Yahoo serves 1m bars for at most 7 days
+	"2m":  "60d", // 2m through 90m bars reach back 60 days
+	"5m":  "60d",
+	"15m": "1mo", // 1mo of 15m bars; Yahoo permits up to 60d
+	"30m": "60d",
+	"90m": "60d",
+	"1h":  "730d", // hourly bars reach back two years
+	"60m": "730d",
+}
+
+// rangeFor returns the chart range to request for interval.
+func rangeFor(interval string) string {
+	if r, ok := ranges[interval]; ok {
+		return r
+	}
+	return defaultRange
+}
+
 // chartResponse mirrors the fields this package reads from Yahoo
 // Finance's chart API; any other field in the response is ignored.
 type chartResponse struct {
@@ -51,22 +82,24 @@ type chartResponse struct {
 
 // Daily returns the newest n daily bars for symbol, oldest first.
 func Daily(ctx context.Context, c *http.Client, symbol string, n int) ([]Bar, error) {
-	return fetch(ctx, c, symbol, "1mo", "1d", n)
+	return fetch(ctx, c, symbol, rangeFor("1d"), "1d", n)
 }
 
 // Intraday returns the newest n bars for symbol at interval, oldest first.
+// The requested range follows interval, so a 780-bar request for 15m bars
+// is answered from a month of history instead of five sessions.
 func Intraday(ctx context.Context, c *http.Client, symbol, interval string, n int) ([]Bar, error) {
-	return fetch(ctx, c, symbol, "5d", interval, n)
+	return fetch(ctx, c, symbol, rangeFor(interval), interval, n)
 }
 
 // fetch calls the chart endpoint for symbol over rng/interval and returns
 // the newest n bars, oldest first.
 func fetch(ctx context.Context, c *http.Client, symbol, rng, interval string, n int) ([]Bar, error) {
-	u := url.URL{
-		Scheme: "https",
-		Host:   "query1.finance.yahoo.com",
-		Path:   "/v8/finance/chart/" + symbol,
+	u, err := url.Parse(chartBaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("marketdata: %s: parse base URL: %w", symbol, err)
 	}
+	u.Path = "/v8/finance/chart/" + symbol
 	q := url.Values{}
 	q.Set("range", rng)
 	q.Set("interval", interval)
