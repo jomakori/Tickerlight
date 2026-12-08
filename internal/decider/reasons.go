@@ -12,4 +12,5 @@ const (
 	ReasonJevError      = "jev_error"
 	ReasonBadResponse   = "bad_response"
 	ReasonSizeInvalid   = "size_invalid"
+	ReasonNoExitPlan    = "no_exit_plan"
 )

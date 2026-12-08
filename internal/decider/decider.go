@@ -10,8 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"time"
+
+	"github.com/jomakori/tickerlight/internal/exits"
+	"github.com/jomakori/tickerlight/internal/marketdata"
 )
 
 // Config is the decider's whole runtime configuration.
@@ -87,14 +91,22 @@ func Size(price float64, cfg Config) (float64, bool) {
 
 // Entry is one journal line.
 type Entry struct {
-	Time      string       `json:"ts"`
-	Symbol    string       `json:"symbol,omitempty"`
-	Quote     *QuoteRecord `json:"quote,omitempty"`
-	Jev       *JevRecord   `json:"jev,omitempty"`
-	Gate      Gate         `json:"gate"`
-	Order     *OrderRecord `json:"order,omitempty"`
-	LatencyMS int64        `json:"latency_ms"`
-	Error     string       `json:"error,omitempty"`
+	Time      string          `json:"ts"`
+	Symbol    string          `json:"symbol,omitempty"`
+	Quote     *QuoteRecord    `json:"quote,omitempty"`
+	Jev       *JevRecord      `json:"jev,omitempty"`
+	Gate      Gate            `json:"gate"`
+	Order     *OrderRecord    `json:"order,omitempty"`
+	ExitPlan  *ExitPlanRecord `json:"exit_plan,omitempty"`
+	LatencyMS int64           `json:"latency_ms"`
+	Error     string          `json:"error,omitempty"`
+}
+
+// ExitPlanRecord is the exit-plan portion of a buy's journal line.
+type ExitPlanRecord struct {
+	Stop   float64 `json:"stop"`
+	Target float64 `json:"target"`
+	ATR    float64 `json:"atr"`
 }
 
 // QuoteRecord is the quote portion of a journal line.
@@ -129,15 +141,38 @@ type Decider struct {
 	Cfg    Config
 	Engine Engine
 	Jev    Caller
-	Now    func() time.Time
-	next   int
+	// Bars fetches daily bars for a symbol. Production wiring leaves this
+	// nil and gets marketdata.Daily over marketDataClient; tests inject a
+	// fake so no test in this package touches the network.
+	Bars BarsFunc
+	Now  func() time.Time
+	next int
 }
+
+// BarsFunc fetches the daily bars an exit plan is derived from.
+type BarsFunc func(ctx context.Context, symbol string) ([]marketdata.Bar, error)
+
+// defaultExitParams are the ATR period and stop/target multiples every
+// buy's exit plan is derived from.
+var defaultExitParams = exits.Params{ATRPeriod: 14, StopATR: 2.0, TargetATR: 4.0}
+
+// marketDataClient is the HTTP client marketdata fetches use, per its own
+// 5s timeout contract.
+var marketDataClient = &http.Client{Timeout: 5 * time.Second}
 
 func (d *Decider) now() time.Time {
 	if d.Now != nil {
 		return d.Now()
 	}
 	return time.Now()
+}
+
+// bars fetches the daily bars for symbol, via d.Bars when set.
+func (d *Decider) bars(ctx context.Context, symbol string) ([]marketdata.Bar, error) {
+	if d.Bars != nil {
+		return d.Bars(ctx, symbol)
+	}
+	return marketdata.Daily(ctx, marketDataClient, symbol, defaultExitParams.ATRPeriod+1)
 }
 
 // NextSymbol returns the symbol for this tick and advances the rotation.
@@ -154,6 +189,8 @@ func (d *Decider) NextSymbol() string {
 func (d *Decider) Tick(ctx context.Context) Entry {
 	start := d.now()
 	e := Entry{Time: start.UTC().Format(time.RFC3339)}
+
+	d.Supervise(ctx)
 
 	arm, err := d.Engine.ArmState(ctx)
 	if err != nil {
@@ -245,6 +282,22 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 	if !ok {
 		e.Gate = Gate{Reason: ReasonSizeInvalid}
 		return d.finish(e, start)
+	}
+
+	if answer.Choice == "buy" {
+		bars, err := d.bars(ctx, symbol)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonNoExitPlan}
+			e.Error = "bars: " + err.Error()
+			return d.finish(e, start)
+		}
+		plan, err := exits.PlanFor(bars, quote.Last, defaultExitParams)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonNoExitPlan}
+			e.Error = "exit_plan: " + err.Error()
+			return d.finish(e, start)
+		}
+		e.ExitPlan = &ExitPlanRecord{Stop: plan.Stop, Target: plan.Target, ATR: plan.ATR}
 	}
 
 	e.Order = &OrderRecord{Qty: qty, Status: "submitted"}

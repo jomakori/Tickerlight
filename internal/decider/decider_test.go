@@ -9,7 +9,19 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jomakori/tickerlight/internal/marketdata"
 )
+
+// fakeBars returns 15 bars with a constant true range of 2, so ATR(14)
+// is deterministically 2 regardless of Wilder smoothing.
+func fakeBars() []marketdata.Bar {
+	bars := make([]marketdata.Bar, 15)
+	for i := range bars {
+		bars[i] = marketdata.Bar{Open: 100, High: 101, Low: 99, Close: 100}
+	}
+	return bars
+}
 
 // fakeEngine records how it was called and replays scripted state.
 type fakeEngine struct {
@@ -20,6 +32,9 @@ type fakeEngine struct {
 	orderResult                                                                         PlaceOrderResult
 	orderErr                                                                            error
 	quote                                                                               Quote
+	quoteBySymbol                                                                       map[string]Quote
+	positions                                                                           []Position
+	positionErr                                                                         error
 }
 
 func (f *fakeEngine) ArmState(context.Context) (ArmState, error) {
@@ -39,7 +54,7 @@ func (f *fakeEngine) Account(context.Context) (Account, error) {
 
 func (f *fakeEngine) Positions(context.Context) ([]Position, error) {
 	f.positionCalls++
-	return nil, nil
+	return f.positions, f.positionErr
 }
 
 func (f *fakeEngine) CapsStatus(context.Context) (CapsStatus, error) {
@@ -47,8 +62,13 @@ func (f *fakeEngine) CapsStatus(context.Context) (CapsStatus, error) {
 	return CapsStatus{PerOrderCapCents: 5000, DailyCapCents: 15000, DailyRemainingCents: 15000, Mode: "live"}, nil
 }
 
-func (f *fakeEngine) Quote(context.Context, string) (Quote, error) {
+func (f *fakeEngine) Quote(_ context.Context, symbol string) (Quote, error) {
 	f.quoteCalls++
+	if f.quoteBySymbol != nil {
+		if q, ok := f.quoteBySymbol[symbol]; ok {
+			return q, nil
+		}
+	}
 	return f.quote, nil
 }
 
@@ -81,7 +101,13 @@ func newDecider(t *testing.T, eng *fakeEngine, jev *fakeJev) *Decider {
 	if eng.quote.Last == 0 {
 		eng.quote = defaultQuote()
 	}
-	return &Decider{Cfg: cfg, Engine: eng, Jev: jev, Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
+	return &Decider{
+		Cfg:    cfg,
+		Engine: eng,
+		Jev:    jev,
+		Bars:   func(context.Context, string) ([]marketdata.Bar, error) { return fakeBars(), nil },
+		Now:    func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
 }
 
 func journalLines(t *testing.T, d *Decider) []Entry {
