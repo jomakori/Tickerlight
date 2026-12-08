@@ -36,6 +36,12 @@ func main() {
 	if v, ok := envFloat("TRADING_MCP_MAX_QTY_PER_SYMBOL"); ok {
 		cfg.MaxQtyPerSymbol = v
 	}
+	if v, ok := envFloat("TRADING_MCP_MC_MIN_PWIN"); ok {
+		cfg.MCMinPWin = v
+	}
+	if v, ok := envFloat("TRADING_MCP_MC_MIN_EV"); ok {
+		cfg.MCMinEV = v
+	}
 
 	key := os.Getenv("TYPESAFE_AI_API_KEY")
 	if key == "" {

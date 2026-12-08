@@ -23,6 +23,30 @@ func fakeBars() []marketdata.Bar {
 	return bars
 }
 
+// fakeIntradayBarsUp returns 90 steadily-rising 15-minute bars, enough
+// for the Monte Carlo gate to pass with a high win rate and positive EV.
+func fakeIntradayBarsUp() []marketdata.Bar {
+	bars := make([]marketdata.Bar, 90)
+	price := 600.0
+	for i := range bars {
+		bars[i] = marketdata.Bar{Close: price}
+		price += 0.5
+	}
+	return bars
+}
+
+// fakeIntradayBarsDown returns 90 steadily-falling 15-minute bars, so
+// the Monte Carlo gate refuses with PWin 0 and non-positive EV.
+func fakeIntradayBarsDown() []marketdata.Bar {
+	bars := make([]marketdata.Bar, 90)
+	price := 620.0
+	for i := range bars {
+		bars[i] = marketdata.Bar{Close: price}
+		price -= 0.5
+	}
+	return bars
+}
+
 // fakeEngine records how it was called and replays scripted state.
 type fakeEngine struct {
 	armed, killed bool
@@ -102,11 +126,12 @@ func newDecider(t *testing.T, eng *fakeEngine, jev *fakeJev) *Decider {
 		eng.quote = defaultQuote()
 	}
 	return &Decider{
-		Cfg:    cfg,
-		Engine: eng,
-		Jev:    jev,
-		Bars:   func(context.Context, string) ([]marketdata.Bar, error) { return fakeBars(), nil },
-		Now:    func() time.Time { return time.Unix(1_700_000_000, 0) },
+		Cfg:          cfg,
+		Engine:       eng,
+		Jev:          jev,
+		Bars:         func(context.Context, string) ([]marketdata.Bar, error) { return fakeBars(), nil },
+		IntradayBars: func(context.Context, string) ([]marketdata.Bar, error) { return fakeIntradayBarsUp(), nil },
+		Now:          func() time.Time { return time.Unix(1_700_000_000, 0) },
 	}
 }
 
@@ -291,6 +316,46 @@ func TestExecutesOnStrongAnswer(t *testing.T) {
 	}
 	if eng.lastOrder.OrderType != "market" || eng.lastOrder.Price != 612.40 {
 		t.Fatalf("order = %+v, want market at midpoint", eng.lastOrder)
+	}
+}
+
+func TestMonteCarloRefusalBlocksBuyNoOrder(t *testing.T) {
+	eng := &fakeEngine{armed: true, orderResult: PlaceOrderResult{Executed: true, BrokerOrderID: "abc-1", Outcome: "executed"}}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	d := newDecider(t, eng, jev)
+	d.IntradayBars = func(context.Context, string) ([]marketdata.Bar, error) { return fakeIntradayBarsDown(), nil }
+
+	e := d.Tick(context.Background())
+
+	if e.Gate.Passed {
+		t.Fatal("gate passed on a montecarlo refusal")
+	}
+	if e.Gate.Reason != ReasonMonteCarlo {
+		t.Fatalf("reason = %q, want %q", e.Gate.Reason, ReasonMonteCarlo)
+	}
+	if eng.orderCalls != 0 {
+		t.Fatalf("order calls = %d, want 0", eng.orderCalls)
+	}
+	if e.MC == nil || e.MC.PWin != 0 {
+		t.Fatalf("mc = %+v, want recorded zero-win result", e.MC)
+	}
+}
+
+func TestMonteCarloPassesJournalsMCRecord(t *testing.T) {
+	eng := &fakeEngine{armed: true, orderResult: PlaceOrderResult{Executed: true, BrokerOrderID: "abc-1", Outcome: "executed"}}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	d := newDecider(t, eng, jev)
+
+	e := d.Tick(context.Background())
+
+	if !e.Gate.Passed {
+		t.Fatalf("gate = %+v, want passed", e.Gate)
+	}
+	if e.MC == nil || e.MC.Paths == 0 {
+		t.Fatalf("mc = %+v, want paths recorded", e.MC)
+	}
+	if eng.orderCalls != 1 {
+		t.Fatalf("order calls = %d, want 1", eng.orderCalls)
 	}
 }
 

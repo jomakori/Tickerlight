@@ -16,6 +16,7 @@ import (
 
 	"github.com/jomakori/tickerlight/internal/exits"
 	"github.com/jomakori/tickerlight/internal/marketdata"
+	"github.com/jomakori/tickerlight/internal/montecarlo"
 )
 
 // Config is the decider's whole runtime configuration.
@@ -28,6 +29,10 @@ type Config struct {
 	MinSetupScore    float64
 	MaxRisk          float64
 	JournalPath      string
+	// MCMinPWin and MCMinEV gate the pre-trade Monte Carlo check: a buy
+	// whose simulated win rate or expected value falls short is refused.
+	MCMinPWin float64
+	MCMinEV   float64
 }
 
 // Defaults returns the production thresholds.
@@ -41,6 +46,8 @@ func Defaults() Config {
 		MinSetupScore:    0.5,
 		MaxRisk:          0.35,
 		JournalPath:      "/data/decisions.jsonl",
+		MCMinPWin:        0.55,
+		MCMinEV:          0.0,
 	}
 }
 
@@ -98,6 +105,7 @@ type Entry struct {
 	Gate      Gate            `json:"gate"`
 	Order     *OrderRecord    `json:"order,omitempty"`
 	ExitPlan  *ExitPlanRecord `json:"exit_plan,omitempty"`
+	MC        *MCRecord       `json:"mc,omitempty"`
 	LatencyMS int64           `json:"latency_ms"`
 	Error     string          `json:"error,omitempty"`
 }
@@ -107,6 +115,15 @@ type ExitPlanRecord struct {
 	Stop   float64 `json:"stop"`
 	Target float64 `json:"target"`
 	ATR    float64 `json:"atr"`
+}
+
+// MCRecord is the Monte Carlo pre-trade gate's portion of a buy's
+// journal line.
+type MCRecord struct {
+	PWin  float64 `json:"p_win"`
+	EV    float64 `json:"ev"`
+	P95DD float64 `json:"p95_dd"`
+	Paths int     `json:"paths"`
 }
 
 // QuoteRecord is the quote portion of a journal line.
@@ -145,11 +162,15 @@ type Decider struct {
 	// nil and gets marketdata.Daily over marketDataClient; tests inject a
 	// fake so no test in this package touches the network.
 	Bars BarsFunc
-	Now  func() time.Time
-	next int
+	// IntradayBars fetches the 15-minute bars the Monte Carlo gate samples
+	// returns from. Production wiring leaves this nil and gets
+	// marketdata.Intraday over marketDataClient; tests inject a fake.
+	IntradayBars BarsFunc
+	Now          func() time.Time
+	next         int
 }
 
-// BarsFunc fetches the daily bars an exit plan is derived from.
+// BarsFunc fetches bars (daily or intraday) for a symbol.
 type BarsFunc func(ctx context.Context, symbol string) ([]marketdata.Bar, error)
 
 // defaultExitParams are the ATR period and stop/target multiples every
@@ -173,6 +194,15 @@ func (d *Decider) bars(ctx context.Context, symbol string) ([]marketdata.Bar, er
 		return d.Bars(ctx, symbol)
 	}
 	return marketdata.Daily(ctx, marketDataClient, symbol, defaultExitParams.ATRPeriod+1)
+}
+
+// intradayBars fetches the 15-minute bars the Monte Carlo gate samples
+// returns from, via d.IntradayBars when set.
+func (d *Decider) intradayBars(ctx context.Context, symbol string) ([]marketdata.Bar, error) {
+	if d.IntradayBars != nil {
+		return d.IntradayBars(ctx, symbol)
+	}
+	return marketdata.Intraday(ctx, marketDataClient, symbol, "15m", 30*26)
 }
 
 // NextSymbol returns the symbol for this tick and advances the rotation.
@@ -298,6 +328,29 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 			return d.finish(e, start)
 		}
 		e.ExitPlan = &ExitPlanRecord{Stop: plan.Stop, Target: plan.Target, ATR: plan.ATR}
+
+		// Monte Carlo pre-trade gate: fail closed on any data or sim error.
+		mcBars, err := d.intradayBars(ctx, symbol)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonMonteCarlo}
+			e.Error = "montecarlo bars: " + err.Error()
+			return d.finish(e, start)
+		}
+		mcCfg := montecarlo.DefaultConfig()
+		mcCfg.MinPWin = d.Cfg.MCMinPWin
+		mcCfg.MinEV = d.Cfg.MCMinEV
+		mcCfg.Seed = montecarlo.SeedFor(symbol, start)
+		mc, err := montecarlo.Simulate(mcBars, plan, quote.Last, mcCfg)
+		if err != nil {
+			e.Gate = Gate{Reason: ReasonMonteCarlo}
+			e.Error = "montecarlo: " + err.Error()
+			return d.finish(e, start)
+		}
+		e.MC = &MCRecord{PWin: mc.PWin, EV: mc.EV, P95DD: mc.P95DD, Paths: mc.Paths}
+		if mc.PWin < mcCfg.MinPWin || mc.EV <= mcCfg.MinEV {
+			e.Gate = Gate{Reason: ReasonMonteCarlo}
+			return d.finish(e, start)
+		}
 	}
 
 	e.Order = &OrderRecord{Qty: qty, Status: "submitted"}
