@@ -46,7 +46,7 @@ var ranges = map[string]string{
 	"1m":  "7d",  // Yahoo serves 1m bars for at most 7 days
 	"2m":  "60d", // 2m through 90m bars reach back 60 days
 	"5m":  "60d",
-	"15m": "1mo", // 1mo of 15m bars; Yahoo permits up to 60d
+	"15m": "60d", // 60d of 15m bars; Yahoo caps 15m at 60d, 1mo yields only ~510 bars
 	"30m": "60d",
 	"90m": "60d",
 	"1h":  "730d", // hourly bars reach back two years
@@ -87,7 +87,7 @@ func Daily(ctx context.Context, c *http.Client, symbol string, n int) ([]Bar, er
 
 // Intraday returns the newest n bars for symbol at interval, oldest first.
 // The requested range follows interval, so a 780-bar request for 15m bars
-// is answered from a month of history instead of five sessions.
+// is answered from 60 days of history instead of five sessions.
 func Intraday(ctx context.Context, c *http.Client, symbol, interval string, n int) ([]Bar, error) {
 	return fetch(ctx, c, symbol, rangeFor(interval), interval, n)
 }

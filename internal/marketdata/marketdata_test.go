@@ -105,11 +105,11 @@ func TestRangeAndIntervalPerRequest(t *testing.T) {
 			wantInterval: "1d",
 		},
 		{
-			name: "gate asks one month of 15m bars",
+			name: "gate asks 60 days of 15m bars",
 			call: func(c *http.Client) ([]Bar, error) {
 				return Intraday(context.Background(), c, "SPY", "15m", 30*26)
 			},
-			wantRange:    "1mo",
+			wantRange:    "60d",
 			wantInterval: "15m",
 		},
 		{
