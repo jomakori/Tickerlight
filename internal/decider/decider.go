@@ -278,15 +278,17 @@ func (d *Decider) intradayBars(ctx context.Context, symbol string) ([]marketdata
 // Tick scans the next batch of the universe and returns every journal
 // entry it wrote, oldest first.
 //
-// Guards run first and stay fail-closed: a disarmed engine, a tripped kill
-// switch, an unreadable cursor, or a failed account/positions/caps read
-// yields a single hold entry and no order. A symbol the venue has no bars
-// for, or whose bars/quote fetch failed, is never evaluated — it is
-// counted in scan_failed and skipped.
+// The daily Jev cap is checked before anything is fetched: once the UTC
+// day's calls are spent (or the journal that proves it cannot be read)
+// the tick holds on llm_budget without scanning, calling Jev, or ordering.
 //
-// The daily Jev cap is a guard too: once the UTC day's calls are spent
-// (or the journal that proves it cannot be read) the tick holds on
-// llm_budget without fetching, calling Jev, or ordering.
+// The batch scan, its cursor advance, and its scan_total/scan_failed
+// counts run next and unconditionally, so a disarmed pod still proves the
+// pipeline. The arm and kill guards are evaluated after the scan and stay
+// fail-closed: they yield a held entry that carries the scan counts and
+// no order. A failed account/positions/caps read after the guards also
+// holds. A symbol the venue has no bars for, or whose bars/quote fetch
+// failed, is never evaluated — it is counted in scan_failed and skipped.
 func (d *Decider) Tick(ctx context.Context) []Entry {
 	start := d.now()
 	stamp := start.UTC().Format(time.RFC3339)
@@ -297,21 +299,6 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 	}
 
 	d.Supervise(ctx)
-
-	arm, err := d.Engine.ArmState(ctx)
-	if err != nil {
-		return hold(ReasonJevError, "arm_state: "+err.Error())
-	}
-	if !arm.Armed {
-		return hold(ReasonNotArmed, "")
-	}
-	kill, err := d.Engine.KillState(ctx)
-	if err != nil {
-		return hold(ReasonJevError, "kill_status: "+err.Error())
-	}
-	if kill.Killed {
-		return hold(ReasonKilled, "")
-	}
 
 	// Read the day's Jev tally before anything is fetched. A journal that
 	// cannot be read holds the tick: without the tally there is no way to
@@ -352,6 +339,28 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 	// out.
 	if err := writeCursor(d.cursorPath(), nextCursor(startIndex, len(symbols), len(d.Cfg.Symbols))); err != nil {
 		return hold(ReasonCursorError, "cursor: "+err.Error())
+	}
+
+	// The scan ran above so a disarmed or killed pod still proves the
+	// pipeline; these guards still block every order and Jev call.
+	holdScanned := func(reason, errText string) []Entry {
+		e := Entry{Time: stamp, Gate: Gate{Reason: reason}, Error: errText}
+		e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+		return []Entry{d.finish(e, start)}
+	}
+	arm, err := d.Engine.ArmState(ctx)
+	if err != nil {
+		return holdScanned(ReasonJevError, "arm_state: "+err.Error())
+	}
+	if !arm.Armed {
+		return holdScanned(ReasonNotArmed, "")
+	}
+	kill, err := d.Engine.KillState(ctx)
+	if err != nil {
+		return holdScanned(ReasonJevError, "kill_status: "+err.Error())
+	}
+	if kill.Killed {
+		return holdScanned(ReasonKilled, "")
 	}
 
 	acct, err := d.Engine.Account(ctx)

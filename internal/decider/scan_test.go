@@ -344,21 +344,56 @@ func TestScanCursorWriteFailureHolds(t *testing.T) {
 	}
 }
 
-// TestScanGuardsStillShortCircuit: the batch scan must not weaken the
-// disarm/kill guards that run before it.
-func TestScanGuardsStillShortCircuit(t *testing.T) {
+// TestDisarmedStillScansButPlacesNoOrders: the disarm guard now runs
+// after the batch scan, so a disarmed engine still fetches bars, advances
+// the cursor, and journals scan counts, but still places no order and
+// makes no Jev call.
+func TestDisarmedStillScansButPlacesNoOrders(t *testing.T) {
 	bars := &fakeBarSource{}
-	d := newScanDecider(t, &fakeEngine{armed: false}, &fakeJev{answer: strongAnswer("buy")}, bars, 4)
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	eng := &fakeEngine{armed: false}
+	d := newScanDecider(t, eng, jev, bars, 4)
 
 	entries := d.Tick(context.Background())
 
 	if len(entries) != 1 || entries[0].Gate.Reason != ReasonNotArmed {
 		t.Fatalf("entries = %+v, want one %q entry", entries, ReasonNotArmed)
 	}
-	if bars.called() != 0 {
-		t.Errorf("bar calls = %d, want 0 while disarmed", bars.called())
+	if entries[0].ScanTotal == 0 {
+		t.Errorf("ScanTotal = %d, want > 0 (the scan ran before the arm gate)", entries[0].ScanTotal)
 	}
-	if got := cursorIndex(t, d); got != 0 {
-		t.Errorf("cursor = %d, want 0 when the tick never scanned", got)
+	if bars.called() == 0 {
+		t.Errorf("bar calls = %d, want > 0 while disarmed", bars.called())
+	}
+	if got := cursorIndex(t, d); got != 4 {
+		t.Errorf("cursor = %d, want 4 (advanced by the batch despite the disarm)", got)
+	}
+	if jev.calls != 0 || eng.orderCalls != 0 {
+		t.Errorf("jev=%d order=%d calls, want 0/0", jev.calls, eng.orderCalls)
+	}
+}
+
+// TestKilledStillScansButPlacesNoOrders: the kill guard, like the disarm
+// guard, runs after the batch scan — the kill switch blocks every order
+// and Jev call but never the scan itself.
+func TestKilledStillScansButPlacesNoOrders(t *testing.T) {
+	bars := &fakeBarSource{}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	eng := &fakeEngine{armed: true, killed: true}
+	d := newScanDecider(t, eng, jev, bars, 4)
+
+	entries := d.Tick(context.Background())
+
+	if len(entries) != 1 || entries[0].Gate.Reason != ReasonKilled {
+		t.Fatalf("entries = %+v, want one %q entry", entries, ReasonKilled)
+	}
+	if entries[0].ScanTotal == 0 {
+		t.Errorf("ScanTotal = %d, want > 0 (the scan ran before the kill gate)", entries[0].ScanTotal)
+	}
+	if bars.called() == 0 {
+		t.Errorf("bar calls = %d, want > 0 while killed", bars.called())
+	}
+	if jev.calls != 0 || eng.orderCalls != 0 {
+		t.Errorf("jev=%d order=%d calls, want 0/0", jev.calls, eng.orderCalls)
 	}
 }
