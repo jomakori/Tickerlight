@@ -133,8 +133,9 @@ func cursorIndex(t *testing.T, d *Decider) int {
 }
 
 // TestScanSkipsNoBarsSymbols is the ticket's fixture: ten symbols, two
-// without bars, so a full-universe pass yields eight evaluations, counts
-// the two skips, and wraps the cursor back to zero.
+// without bars. The batch counts the two skips, screens the rest, and
+// sends only the screen winners on — inside the top three here, so the
+// skipped symbols never reach a quote, a Jev call or an order.
 func TestScanSkipsNoBarsSymbols(t *testing.T) {
 	bars := &fakeBarSource{noBars: map[string]bool{"S03": true, "S07": true}}
 	eng := &fakeEngine{armed: true, quote: defaultQuote()}
@@ -143,24 +144,22 @@ func TestScanSkipsNoBarsSymbols(t *testing.T) {
 
 	entries := d.Tick(context.Background())
 
-	if len(entries) != 8 {
-		t.Fatalf("evaluations = %d, want 8 (%s)", len(entries), entrySymbols(entries))
-	}
-	wantSymbols := "S00,S01,S02,S04,S05,S06,S08,S09"
-	if got := entrySymbols(entries); got != wantSymbols {
-		t.Fatalf("evaluated %s, want %s", got, wantSymbols)
+	if len(entries) != d.topN() {
+		t.Fatalf("candidates = %d, want %d (%s)", len(entries), d.topN(), entrySymbols(entries))
 	}
 	for _, e := range entries {
 		if e.ScanTotal != 10 || e.ScanFailed != 2 {
 			t.Fatalf("%s scan = %d/%d, want 10/2", e.Symbol, e.ScanTotal, e.ScanFailed)
 		}
+		if e.Symbol == "S03" || e.Symbol == "S07" {
+			t.Fatalf("evaluated %s, want no symbol that failed to price", e.Symbol)
+		}
 	}
-	if jev.calls != 8 {
-		t.Errorf("jev calls = %d, want 8 (a skipped symbol is never evaluated)", jev.calls)
+	if jev.calls != d.topN() {
+		t.Errorf("jev calls = %d, want %d (only screen winners are sent on)", jev.calls, d.topN())
 	}
-	// A symbol with no bars must not be quoted: nothing to size against.
-	if quoted := eng.symbolsQuoted(); len(quoted) != 8 || quoted[2] == "S03" {
-		t.Errorf("quoted = %v, want the eight priced symbols", quoted)
+	if quoted := eng.symbolsQuoted(); len(quoted) != d.topN() {
+		t.Errorf("quoted = %v, want the %d screen winners", quoted, d.topN())
 	}
 	if eng.orderCalls != 0 {
 		t.Errorf("orders = %d, want 0 on hold answers", eng.orderCalls)
@@ -177,22 +176,14 @@ func TestScanCursorAdvancesByBatchAndWraps(t *testing.T) {
 	jev := &fakeJev{answer: strongAnswer("hold")}
 	d := newScanDecider(t, eng, jev, nil, 4)
 
-	cases := []struct {
-		symbols string
-		cursor  int
-	}{
-		{"S00,S01,S02,S03", 4},
-		{"S04,S05,S06,S07", 8},
-		{"S08,S09,S00,S01", 2},
-		{"S02,S03,S04,S05", 6},
-	}
-	for i, tc := range cases {
+	cases := []int{4, 8, 2, 6}
+	for i, want := range cases {
 		entries := d.Tick(context.Background())
-		if got := entrySymbols(entries); got != tc.symbols {
-			t.Fatalf("tick %d symbols = %s, want %s", i+1, got, tc.symbols)
+		if len(entries) != d.topN() {
+			t.Fatalf("tick %d candidates = %d, want %d", i+1, len(entries), d.topN())
 		}
-		if got := cursorIndex(t, d); got != tc.cursor {
-			t.Fatalf("tick %d cursor = %d, want %d", i+1, got, tc.cursor)
+		if got := cursorIndex(t, d); got != want {
+			t.Fatalf("tick %d cursor = %d, want %d", i+1, got, want)
 		}
 	}
 }
@@ -210,30 +201,30 @@ func TestScanResumesFromPersistedCursor(t *testing.T) {
 
 	restarted := &Decider{Cfg: first.Cfg, Engine: eng, Jev: jev, Bars: first.Bars, IntradayBars: first.IntradayBars, Now: first.Now}
 	entries := restarted.Tick(context.Background())
-	if got := entrySymbols(entries); got != "S06,S07,S08,S09" {
-		t.Fatalf("resumed batch = %s, want S06,S07,S08,S09", got)
+	if len(entries) != restarted.topN() {
+		t.Fatalf("resumed candidates = %d (%s), want %d", len(entries), entrySymbols(entries), restarted.topN())
 	}
 	if got := cursorIndex(t, restarted); got != 0 {
 		t.Fatalf("cursor = %d, want 0 after wrapping", got)
 	}
 }
 
-// TestScanFetchFailureFailsClosed: a symbol whose quote fails is counted
-// and journalled with fetch_error, and no order is placed for it — the
-// failure closes that symbol only, never the healthy members of the batch.
+// TestScanFetchFailureFailsClosed: a screen winner whose quote fails is
+// journalled with fetch_error and places no order, and the failure closes
+// that symbol only — never the other winners in the batch.
 func TestScanFetchFailureFailsClosed(t *testing.T) {
-	eng := &fakeEngine{armed: true, quote: defaultQuote(), quoteErrs: map[string]error{"S05": fmt.Errorf("dial tcp: timeout")}}
+	eng := &fakeEngine{armed: true, quote: defaultQuote(), quoteErrs: map[string]error{"S01": fmt.Errorf("dial tcp: timeout")}}
 	jev := &fakeJev{answer: strongAnswer("buy")}
 	d := newScanDecider(t, eng, jev, &fakeBarSource{noBars: map[string]bool{"S09": true}}, 10)
 
 	entries := d.Tick(context.Background())
 
-	if len(entries) != 9 {
-		t.Fatalf("entries = %d, want 9 (%s)", len(entries), entrySymbols(entries))
+	if len(entries) != 3 {
+		t.Fatalf("entries = %d, want 3 (%s)", len(entries), entrySymbols(entries))
 	}
 	var failed *Entry
 	for i := range entries {
-		if entries[i].Symbol == "S05" {
+		if entries[i].Symbol == "S01" {
 			failed = &entries[i]
 		}
 	}
@@ -241,21 +232,21 @@ func TestScanFetchFailureFailsClosed(t *testing.T) {
 		t.Fatal("no entry for the symbol whose quote failed")
 	}
 	if failed.Gate.Reason != ReasonFetchError || failed.Gate.Passed || failed.Order != nil {
-		t.Fatalf("S05 entry = %+v, want reason %q and no order", failed, ReasonFetchError)
+		t.Fatalf("S01 entry = %+v, want reason %q and no order", failed, ReasonFetchError)
 	}
-	if failed.ScanTotal != 10 || failed.ScanFailed != 2 {
-		t.Errorf("S05 scan = %d/%d, want 10/2", failed.ScanTotal, failed.ScanFailed)
+	if failed.ScanTotal != 10 || failed.ScanFailed != 1 {
+		t.Errorf("S01 scan = %d/%d, want 10/1", failed.ScanTotal, failed.ScanFailed)
 	}
 	for _, symbol := range eng.orderedSymbols() {
-		if symbol == "S05" || symbol == "S09" {
+		if symbol == "S01" || symbol == "S09" {
 			t.Fatalf("order placed for %s, want none for a symbol that failed to price", symbol)
 		}
 	}
-	if eng.orderCalls != 8 {
-		t.Errorf("orders = %d, want 8 (one per priced symbol)", eng.orderCalls)
+	if eng.orderCalls != 2 {
+		t.Errorf("orders = %d, want 2 (one per other screen winner)", eng.orderCalls)
 	}
-	if got, _ := eng.callCounts(); got != 9 {
-		t.Errorf("quote calls = %d, want 9 (no retry of the failed symbol)", got)
+	if got, _ := eng.callCounts(); got != 3 {
+		t.Errorf("quote calls = %d, want 3 (screen winners only, no retry)", got)
 	}
 }
 
@@ -370,6 +361,11 @@ func TestDisarmedStillScansButPlacesNoOrders(t *testing.T) {
 	}
 	if jev.calls != 0 || eng.orderCalls != 0 {
 		t.Errorf("jev=%d order=%d calls, want 0/0", jev.calls, eng.orderCalls)
+	}
+	// The scan prices from bars alone: a disarmed tick never asks the
+	// venue for a quote, so the spread guard cannot inflate scan_failed.
+	if got, _ := eng.callCounts(); got != 0 {
+		t.Errorf("quote calls = %d, want 0 while disarmed", got)
 	}
 }
 
