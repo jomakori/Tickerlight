@@ -19,7 +19,7 @@ import (
 // fakeBars returns 15 bars with a constant true range of 2, so ATR(14)
 // is deterministically 2 regardless of Wilder smoothing.
 func fakeBars() []marketdata.Bar {
-	bars := make([]marketdata.Bar, 15)
+	bars := make([]marketdata.Bar, 30)
 	for i := range bars {
 		bars[i] = marketdata.Bar{Open: 100, High: 101, Low: 99, Close: 100}
 	}

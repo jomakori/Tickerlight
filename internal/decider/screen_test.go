@@ -47,7 +47,7 @@ func lastMoveSeries(symbol string, n int, close, lastClose, volume, lastVolume f
 
 // priced wraps bars into the scan result a tick hands the screen.
 func priced(symbol string, bars []marketdata.Bar) scanResult {
-	return scanResult{symbol: symbol, quote: Quote{Symbol: symbol, Last: 100}, bars: bars}
+	return scanResult{symbol: symbol, bars: bars}
 }
 
 func rowSymbols(rows []screenRow) string {

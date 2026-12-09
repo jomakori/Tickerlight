@@ -377,17 +377,22 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 	}
 
 	entries := make([]Entry, 0, len(results))
+	bySymbol := make(map[string]scanResult, len(results))
 	for _, r := range results {
-		switch {
-		case r.skip:
-			continue
-		case r.err != nil:
+		bySymbol[r.symbol] = r
+		if r.err != nil {
 			e := Entry{Time: stamp, Symbol: r.symbol, Gate: Gate{Reason: ReasonFetchError}, Error: r.err.Error()}
 			e.ScanTotal, e.ScanFailed = counts.total, counts.failed
 			entries = append(entries, d.finish(e, start))
-		default:
-			entries = append(entries, d.decide(ctx, start, stamp, r, acct, positions, caps, counts, budget))
 		}
+	}
+	// Only the screen winners reach a quote, a Jev call and an order: the
+	// batch is priced from bars, the ranking decides, the venue is asked
+	// for the few names actually being traded.
+	candidates := d.selectTop(results)
+	fmt.Fprintf(os.Stderr, "decider: scan=%d/%d candidates=%d\n", counts.total, counts.failed, len(candidates))
+	for _, row := range candidates {
+		entries = append(entries, d.decide(ctx, start, stamp, bySymbol[row.Symbol], acct, positions, caps, counts, budget))
 	}
 	if len(entries) == 0 {
 		e := Entry{Time: stamp, Gate: Gate{Reason: ReasonNoSymbols}}
@@ -397,14 +402,23 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 	return entries
 }
 
-// decide takes one priced symbol through Jev, the gate, sizing, the
-// engine's order call, and the journal. Any failure returns a held entry:
-// no path here places an order after an error. A symbol that arrives after
-// the day's Jev cap is spent is journalled on llm_budget and never called.
+// decide takes one priced symbol through a quote fetch, Jev, the gate,
+// sizing, the engine's order call, and the journal. The quote is fetched
+// here, not during the scan: screening only needs bars, so only the
+// symbols that reach a decision ever cost the venue a quote read. Any
+// failure returns a held entry: no path here places an order after an
+// error. A symbol that arrives after the day's Jev cap is spent is
+// journalled on llm_budget and never called.
 func (d *Decider) decide(ctx context.Context, start time.Time, stamp string, r scanResult, acct Account, positions []Position, caps CapsStatus, counts scanCounts, budget *jevBudget) Entry {
-	quote := r.quote
 	e := Entry{Time: stamp, Symbol: r.symbol}
 	e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+
+	quote, err := d.Engine.Quote(ctx, r.symbol)
+	if err != nil {
+		e.Gate.Reason = ReasonFetchError
+		e.Error = "quote: " + err.Error()
+		return d.finish(e, start)
+	}
 
 	change := 0.0
 	if quote.PrevClose > 0 {

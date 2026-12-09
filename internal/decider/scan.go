@@ -1,11 +1,11 @@
 package decider
 
 // Batch scan: one tick walks Cfg.ScanBatch symbols starting at the
-// persisted cursor, fetches bars and quotes for them with bounded
-// concurrency, drops the symbols the venue has no bars for, and only then
-// evaluates the survivors. The cursor moves by the batch size, not by the
-// number of survivors, so a symbol that is skipped this pass is not
-// skipped from every later pass.
+// persisted cursor, fetches bars for them with bounded concurrency,
+// drops the symbols the venue has no bars for, and only then evaluates
+// the survivors. The cursor moves by the batch size, not by the number
+// of survivors, so a symbol that is skipped this pass is not skipped
+// from every later pass.
 
 import (
 	"context"
@@ -16,10 +16,10 @@ import (
 	"github.com/jomakori/tickerlight/internal/marketdata"
 )
 
-// scanConcurrency is the ceiling on in-flight bar/quote fetches per tick.
-// The venue tolerates a handful of parallel reads; more than this just
-// trips its rate limiter, and fewer makes a 500-symbol universe scan too
-// slow for a 15-minute tick.
+// scanConcurrency is the ceiling on in-flight bar fetches per tick. The
+// venue tolerates a handful of parallel reads; more than this just trips
+// its rate limiter, and fewer makes a 500-symbol universe scan too slow
+// for a 15-minute tick.
 const scanConcurrency = 6
 
 // defaultScanBatch is the batch the decider walks when Cfg.ScanBatch is
@@ -31,7 +31,6 @@ const defaultScanBatch = 20
 // failed for another reason and is journalled without an order.
 type scanResult struct {
 	symbol string
-	quote  Quote
 	// bars is the symbol's full bar set as fetched. The screen ranks
 	// from this, so the tick never re-reads a symbol it already has.
 	bars []marketdata.Bar
@@ -86,7 +85,7 @@ func nextCursor(index, batch, universe int) int {
 	return (index + batch) % universe
 }
 
-// fetch reads bars and quotes for every symbol in the batch with at most
+// fetch reads bars for every symbol in the batch with at most
 // scanConcurrency calls in flight. Results come back in batch order so the
 // journal reads left to right.
 func (d *Decider) fetch(ctx context.Context, symbols []string) []scanResult {
@@ -106,9 +105,9 @@ func (d *Decider) fetch(ctx context.Context, symbols []string) []scanResult {
 	return results
 }
 
-// fetchOne reads one symbol's bars and quote. A symbol with no bars never
-// reaches the quote call: there is nothing to size against, and the venue
-// would bill the read anyway.
+// fetchOne reads one symbol's bars. Screening only needs bars, not a
+// tradeable quote: the quote is fetched later, at decision time, for the
+// handful of symbols that survive the screen.
 func (d *Decider) fetchOne(ctx context.Context, symbol string) scanResult {
 	r := scanResult{symbol: symbol}
 	bars, err := d.bars(ctx, symbol)
@@ -127,11 +126,5 @@ func (d *Decider) fetchOne(ctx context.Context, symbol string) scanResult {
 		return r
 	}
 	r.bars = bars
-	quote, err := d.Engine.Quote(ctx, symbol)
-	if err != nil {
-		r.err = fmt.Errorf("quote: %w", err)
-		return r
-	}
-	r.quote = quote
 	return r
 }
