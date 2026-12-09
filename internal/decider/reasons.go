@@ -24,5 +24,7 @@ const (
 	// ReasonLLMBudget is a tick that may not call Jev because the UTC
 	// day's call cap is spent, or because the journal that proves how
 	// much is spent could not be read. No Jev call, no order.
-	ReasonLLMBudget = "llm_budget"
+	ReasonLLMBudget  = "llm_budget"
+	ReasonNoExitPlan = "no_exit_plan"
+	ReasonMonteCarlo = "montecarlo"
 )

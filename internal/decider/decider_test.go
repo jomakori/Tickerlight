@@ -11,7 +11,44 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jomakori/tickerlight/internal/calibration"
+	"github.com/jomakori/tickerlight/internal/marketdata"
 )
+
+// fakeBars returns 15 bars with a constant true range of 2, so ATR(14)
+// is deterministically 2 regardless of Wilder smoothing.
+func fakeBars() []marketdata.Bar {
+	bars := make([]marketdata.Bar, 15)
+	for i := range bars {
+		bars[i] = marketdata.Bar{Open: 100, High: 101, Low: 99, Close: 100}
+	}
+	return bars
+}
+
+// fakeIntradayBarsUp returns 90 steadily-rising 15-minute bars, enough
+// for the Monte Carlo gate to pass with a high win rate and positive EV.
+func fakeIntradayBarsUp() []marketdata.Bar {
+	bars := make([]marketdata.Bar, 90)
+	price := 600.0
+	for i := range bars {
+		bars[i] = marketdata.Bar{Close: price}
+		price += 0.5
+	}
+	return bars
+}
+
+// fakeIntradayBarsDown returns 90 steadily-falling 15-minute bars, so
+// the Monte Carlo gate refuses with PWin 0 and non-positive EV.
+func fakeIntradayBarsDown() []marketdata.Bar {
+	bars := make([]marketdata.Bar, 90)
+	price := 620.0
+	for i := range bars {
+		bars[i] = marketdata.Bar{Close: price}
+		price -= 0.5
+	}
+	return bars
+}
 
 // fakeEngine records how it was called and replays scripted state.
 type fakeEngine struct {
@@ -30,7 +67,10 @@ type fakeEngine struct {
 	// quoted records every symbol Quote was called for.
 	quoted map[string]struct{}
 	// ordered records every symbol an order was placed for.
-	ordered map[string]struct{}
+	ordered       map[string]struct{}
+	quoteBySymbol map[string]Quote
+	positions     []Position
+	positionErr   error
 }
 
 func (f *fakeEngine) ArmState(context.Context) (ArmState, error) {
@@ -58,7 +98,7 @@ func (f *fakeEngine) Positions(context.Context) ([]Position, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.positionCalls++
-	return nil, nil
+	return f.positions, f.positionErr
 }
 
 func (f *fakeEngine) CapsStatus(context.Context) (CapsStatus, error) {
@@ -75,9 +115,14 @@ func (f *fakeEngine) Quote(_ context.Context, symbol string) (Quote, error) {
 		f.quoted = make(map[string]struct{})
 	}
 	f.quoted[symbol] = struct{}{}
+	err := f.quoteErrs[symbol]
+	bySymbol, ok := f.quoteBySymbol[symbol]
 	f.mu.Unlock()
-	if err, ok := f.quoteErrs[symbol]; ok {
+	if err != nil {
 		return Quote{}, err
+	}
+	if ok {
+		return bySymbol, nil
 	}
 	q := f.quote
 	q.Symbol = symbol
@@ -152,7 +197,14 @@ func newDecider(t *testing.T, eng *fakeEngine, jev *fakeJev) *Decider {
 	if eng.quote.Last == 0 {
 		eng.quote = defaultQuote()
 	}
-	return &Decider{Cfg: cfg, Engine: eng, Jev: jev, Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
+	return &Decider{
+		Cfg:          cfg,
+		Engine:       eng,
+		Jev:          jev,
+		Bars:         func(context.Context, string) ([]marketdata.Bar, error) { return fakeBars(), nil },
+		IntradayBars: func(context.Context, string) ([]marketdata.Bar, error) { return fakeIntradayBarsUp(), nil },
+		Now:          func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
 }
 
 // only asserts a tick produced exactly one entry and returns it. Tests
@@ -243,6 +295,7 @@ func TestGateBoundaries(t *testing.T) {
 		}
 	}
 	cfg := Defaults()
+	cfg.MinProbability = 0.65 // pin the floor explicitly: Defaults' floor is 0.52, this test exercises the mechanism at a fixed bar
 	cases := []struct {
 		name   string
 		mutate func(*Answer)
@@ -350,6 +403,46 @@ func TestExecutesOnStrongAnswer(t *testing.T) {
 	}
 }
 
+func TestMonteCarloRefusalBlocksBuyNoOrder(t *testing.T) {
+	eng := &fakeEngine{armed: true, orderResult: PlaceOrderResult{Executed: true, BrokerOrderID: "abc-1", Outcome: "executed"}}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	d := newDecider(t, eng, jev)
+	d.IntradayBars = func(context.Context, string) ([]marketdata.Bar, error) { return fakeIntradayBarsDown(), nil }
+
+	e := only(t, d.Tick(context.Background()))
+
+	if e.Gate.Passed {
+		t.Fatal("gate passed on a montecarlo refusal")
+	}
+	if e.Gate.Reason != ReasonMonteCarlo {
+		t.Fatalf("reason = %q, want %q", e.Gate.Reason, ReasonMonteCarlo)
+	}
+	if eng.orderCalls != 0 {
+		t.Fatalf("order calls = %d, want 0", eng.orderCalls)
+	}
+	if e.MC == nil || e.MC.PWin != 0 {
+		t.Fatalf("mc = %+v, want recorded zero-win result", e.MC)
+	}
+}
+
+func TestMonteCarloPassesJournalsMCRecord(t *testing.T) {
+	eng := &fakeEngine{armed: true, orderResult: PlaceOrderResult{Executed: true, BrokerOrderID: "abc-1", Outcome: "executed"}}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	d := newDecider(t, eng, jev)
+
+	e := only(t, d.Tick(context.Background()))
+
+	if !e.Gate.Passed {
+		t.Fatalf("gate = %+v, want passed", e.Gate)
+	}
+	if e.MC == nil || e.MC.Paths == 0 {
+		t.Fatalf("mc = %+v, want paths recorded", e.MC)
+	}
+	if eng.orderCalls != 1 {
+		t.Fatalf("order calls = %d, want 1", eng.orderCalls)
+	}
+}
+
 func TestEngineBlockIsJournaled(t *testing.T) {
 	eng := &fakeEngine{armed: true, orderResult: PlaceOrderResult{Executed: false, Outcome: "blocked:qty_disagrees_with_sizing"}}
 	a := strongAnswer("sell")
@@ -445,5 +538,125 @@ func TestScanBatchCappedAtUniverse(t *testing.T) {
 	d := &Decider{Cfg: Config{Symbols: []string{"AAPL", "MSFT"}, ScanBatch: 9}}
 	if got := len(d.batchSymbols(0)); got != 2 {
 		t.Fatalf("batch size = %d, want 2 (capped at universe)", got)
+	}
+}
+
+func rawAnswer(p float64) Answer {
+	return Answer{
+		Choice:        "buy",
+		Probabilities: map[string]float64{"buy": p, "sell": 0.02, "hold": 0.98 - p},
+		Score:         0.60,
+		Noul:          0.10,
+	}
+}
+
+func TestEvaluateWithCalibratedBar(t *testing.T) {
+	cases := []struct {
+		name    string
+		p       float64
+		th      calibration.Thresholds
+		passed  bool
+		reason  string
+		wantBar float64
+	}{
+		{"no history above floor", 0.58, calibration.Thresholds{}, true, "", 0.52},
+		{"no history below floor", 0.51, calibration.Thresholds{}, false, ReasonLowConfidence, 0.52},
+		{"calibrated bar passes", 0.58, calibration.Thresholds{Samples: 100, Percentile: 0.55, Effective: 0.55}, true, "", 0.55},
+		{"calibrated bar rejects", 0.54, calibration.Thresholds{Samples: 100, Percentile: 0.55, Effective: 0.55}, false, ReasonLowConfidence, 0.55},
+		{"exactly at calibrated bar", 0.55, calibration.Thresholds{Samples: 100, Percentile: 0.55, Effective: 0.55}, true, "", 0.55},
+		{"floor beats lower percentile", 0.51, calibration.Thresholds{Samples: 100, Percentile: 0.50, Effective: 0.52}, false, ReasonLowConfidence, 0.52},
+		{"under 50 samples ignores percentile", 0.58, calibration.Thresholds{Samples: 49, Percentile: 0.90, Effective: 0.90}, true, "", 0.52},
+		{"setup arm still second", 0.58, calibration.Thresholds{Samples: 100, Percentile: 0.55, Effective: 0.55}, false, ReasonLowSetupScore, 0.55},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			a := rawAnswer(tc.p)
+			if tc.name == "setup arm still second" {
+				a.Score = 0.40
+			}
+			g := EvaluateWith(a, cfg, tc.th)
+			if g.Passed != tc.passed || g.Reason != tc.reason {
+				t.Fatalf("gate = %+v, want passed=%v reason=%q", g, tc.passed, tc.reason)
+			}
+			if g.PercentileThreshold != tc.wantBar {
+				t.Fatalf("PercentileThreshold = %v, want %v", g.PercentileThreshold, tc.wantBar)
+			}
+		})
+	}
+}
+
+func TestEvaluateWithPassesWhatOldFloorRejected(t *testing.T) {
+	a := rawAnswer(0.58)
+	old := Defaults()
+	old.MinProbability = 0.65
+	if g := Evaluate(a, old); g.Passed || g.Reason != ReasonLowConfidence {
+		t.Fatalf("Evaluate against 0.65 = %+v, want low_confidence", g)
+	}
+	th := calibration.Thresholds{Samples: 120, Percentile: 0.55, Effective: 0.55}
+	if g := EvaluateWith(a, Defaults(), th); !g.Passed {
+		t.Fatalf("EvaluateWith against Effective 0.55 = %+v, want pass", g)
+	}
+}
+
+// seedCalibrationJournal appends n buy lines carrying P(buy) = p.
+func seedCalibrationJournal(t *testing.T, path string, n int, p func(i int) float64) {
+	t.Helper()
+	entries := make([]Entry, n)
+	for i := range entries {
+		pi := p(i)
+		entries[i] = Entry{
+			// Stamped on the fixture day: the daily call cap reads the
+			// date off the line, and a blank ts would hold the tick.
+			Time: time.Unix(1_700_000_000, 0).UTC().Format(time.RFC3339),
+			Jev: &JevRecord{
+				Choice:        "buy",
+				Probabilities: map[string]float64{"buy": pi, "sell": 0.02, "hold": 0.98 - pi},
+			},
+		}
+	}
+	seedJournal(t, path, entries...)
+}
+
+func TestTickCalibrationEnforcesFloor(t *testing.T) {
+	eng := &fakeEngine{armed: true}
+	jev := &fakeJev{answer: rawAnswer(0.51)}
+	d := newDecider(t, eng, jev)
+	// 60 samples at 0.50: the p90 percentile is below the 0.52 floor.
+	seedCalibrationJournal(t, d.Cfg.JournalPath, 60, func(int) float64 { return 0.50 })
+
+	e := only(t, d.Tick(context.Background()))
+	if e.Gate.Reason != ReasonLowConfidence {
+		t.Fatalf("reason = %q, want %q (floor must win over a lower percentile)", e.Gate.Reason, ReasonLowConfidence)
+	}
+	if e.Gate.PercentileThreshold != 0.52 {
+		t.Fatalf("PercentileThreshold = %v, want floor 0.52", e.Gate.PercentileThreshold)
+	}
+	if jev.calls != 1 || eng.orderCalls != 0 {
+		t.Fatalf("jev=%d order=%d calls, want 1/0", jev.calls, eng.orderCalls)
+	}
+	lines := journalLines(t, d)
+	last := lines[len(lines)-1]
+	if last.Gate.Reason != ReasonLowConfidence || last.Gate.PercentileThreshold != 0.52 {
+		t.Fatalf("journal gate = %+v, want percentile_threshold 0.52 recorded", last.Gate)
+	}
+}
+
+func TestTickCalibrationRaisesBarAboveFloor(t *testing.T) {
+	eng := &fakeEngine{armed: true}
+	jev := &fakeJev{answer: rawAnswer(0.58)}
+	d := newDecider(t, eng, jev)
+	// 60 samples from 0.58 to 0.6095: p90 sits near 0.606, above the floor.
+	seedCalibrationJournal(t, d.Cfg.JournalPath, 60, func(i int) float64 { return 0.58 + float64(i)*0.0005 })
+
+	e := only(t, d.Tick(context.Background()))
+	if e.Gate.Reason != ReasonLowConfidence {
+		t.Fatalf("reason = %q, want %q (0.58 must sit under the calibrated bar)", e.Gate.Reason, ReasonLowConfidence)
+	}
+	if e.Gate.PercentileThreshold < 0.60 || e.Gate.PercentileThreshold > 0.62 {
+		t.Fatalf("PercentileThreshold = %v, want p90 of the seeded history", e.Gate.PercentileThreshold)
+	}
+	if eng.orderCalls != 0 {
+		t.Fatalf("order calls = %d, want 0", eng.orderCalls)
 	}
 }

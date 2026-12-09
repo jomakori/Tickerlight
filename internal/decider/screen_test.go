@@ -17,12 +17,11 @@ var screenBase = time.Unix(1_700_000_000, 0).UTC()
 // flatSeries builds n bars that all close at close, each with a one-point
 // span on either side and the same volume. ATR, return and volume ratio
 // are then all knowable by hand, which is the point.
-func flatSeries(symbol string, n int, close, volume float64) []marketdata.Bar {
+func flatSeries(_ string, n int, close, volume float64) []marketdata.Bar {
 	bars := make([]marketdata.Bar, n)
 	for i := range bars {
 		bars[i] = marketdata.Bar{
-			Symbol: symbol,
-			Start:  screenBase.Add(time.Duration(i) * 24 * time.Hour),
+			TS:     screenBase.Add(time.Duration(i) * 24 * time.Hour),
 			Open:   close,
 			High:   close + 1,
 			Low:    close - 1,

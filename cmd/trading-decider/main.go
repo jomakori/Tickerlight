@@ -19,22 +19,26 @@ import (
 )
 
 func main() {
-	interval := flag.Duration("interval", envDuration("DECIDER_INTERVAL", 15*time.Minute), "tick interval")
-	journal := flag.String("journal", envString("DECIDER_JOURNAL", "/data/decisions.jsonl"), "append-only decision journal")
-	cursor := flag.String("cursor", envString("DECIDER_CURSOR", decider.DefaultCursorPath), "persisted scan cursor")
-	scanBatch := flag.Int("scan-batch", envIntDefault("DECIDER_SCAN_BATCH", decider.Defaults().ScanBatch), "symbols per scan")
-	llmDailyCap := flag.Int("llm-daily-cap", envIntDefault("DECIDER_LLM_DAILY_CAP", decider.Defaults().LLMDailyCap), "max Jev calls per UTC day")
-	llmTopN := flag.Int("llm-top-n", envIntDefault("DECIDER_LLM_TOP_N", decider.Defaults().LLMTopN), "screen winners sent to Jev per tick")
+	cfg := decider.Defaults()
+	interval := flag.Duration("interval", envDuration("DECIDER_INTERVAL", cfg.Interval), "tick interval")
+	journal := flag.String("journal", envString("DECIDER_JOURNAL", cfg.JournalPath), "append-only decision journal")
+	cursor := flag.String("cursor", envString("DECIDER_CURSOR", cfg.CursorPath), "persisted scan cursor")
+	scanBatch := flag.Int("scan-batch", envIntDefault("DECIDER_SCAN_BATCH", cfg.ScanBatch), "symbols per scan")
+	llmDailyCap := flag.Int("llm-daily-cap", envIntDefault("DECIDER_LLM_DAILY_CAP", cfg.LLMDailyCap), "max Jev calls per UTC day")
+	llmTopN := flag.Int("llm-top-n", envIntDefault("DECIDER_LLM_TOP_N", cfg.LLMTopN), "screen winners sent to Jev per tick")
 	once := flag.Bool("once", false, "run a single tick and exit")
+	minProbability := flag.Float64("min-probability", envFloatOr("TICKERLIGHT_MIN_PROBABILITY", cfg.MinProbability), "absolute floor on P(choice)")
+	minProbabilityPercentile := flag.Float64("min-probability-percentile", envFloatOr("TICKERLIGHT_MIN_PROBABILITY_PERCENTILE", cfg.MinProbabilityPercentile), "percentile of recent P(choice) the confidence gate calibrates to")
 	flag.Parse()
 
-	cfg := decider.Defaults()
 	cfg.Interval = *interval
 	cfg.JournalPath = *journal
 	cfg.CursorPath = *cursor
 	cfg.ScanBatch = *scanBatch
 	cfg.LLMDailyCap = *llmDailyCap
 	cfg.LLMTopN = *llmTopN
+	cfg.MinProbability = *minProbability
+	cfg.MinProbabilityPercentile = *minProbabilityPercentile
 	if s := envString("DECIDER_SYMBOLS", ""); s != "" {
 		symbols, err := universe.Parse(s)
 		if err != nil {
@@ -47,6 +51,12 @@ func main() {
 	}
 	if v, ok := envFloat("TRADING_MCP_MAX_QTY_PER_SYMBOL"); ok {
 		cfg.MaxQtyPerSymbol = v
+	}
+	if v, ok := envFloat("TRADING_MCP_MC_MIN_PWIN"); ok {
+		cfg.MCMinPWin = v
+	}
+	if v, ok := envFloat("TRADING_MCP_MC_MIN_EV"); ok {
+		cfg.MCMinEV = v
 	}
 
 	key := os.Getenv("TYPESAFE_AI_API_KEY")
@@ -154,4 +164,11 @@ func envFloat(key string) (float64, bool) {
 		return 0, false
 	}
 	return f, true
+}
+
+func envFloatOr(key string, def float64) float64 {
+	if v, ok := envFloat(key); ok {
+		return v
+	}
+	return def
 }

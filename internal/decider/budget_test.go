@@ -12,7 +12,7 @@ import (
 
 // seedJournal writes raw journal lines so a test can stand in for a day's
 // history written by an earlier process.
-func seedJournal(t *testing.T, path string, lines ...string) {
+func seedJournalLines(t *testing.T, path string, lines ...string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o640); err != nil {
 		t.Fatalf("seed journal: %v", err)
@@ -24,7 +24,7 @@ func seedJournal(t *testing.T, path string, lines ...string) {
 // previous days, other zones, or gate holds that never reached Jev.
 func TestCountJevCallsPerUTCDay(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "decisions.jsonl")
-	seedJournal(t, path,
+	seedJournalLines(t, path,
 		`{"ts":"2023-11-14T01:00:00Z","jev":{"choice":"buy"},"gate":{"passed":true}}`,
 		`{"ts":"2023-11-14T23:59:59Z","jev_called":true,"gate":{"reason":"jev_error"}}`,
 		`{"ts":"2023-11-15T00:00:00Z","jev":{"choice":"buy"},"gate":{"passed":true}}`,
@@ -55,7 +55,7 @@ func TestCountJevCallsMissingJournalIsZero(t *testing.T) {
 // that cannot be parsed could be hiding a call, so it is an error.
 func TestCountJevCallsCorruptJournalFails(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "decisions.jsonl")
-	seedJournal(t, path, `{"ts":"2023-11-14T01:00:00Z","jev":{"choice":"bu`)
+	seedJournalLines(t, path, `{"ts":"2023-11-14T01:00:00Z","jev":{"choice":"bu`)
 	if _, err := countJevCalls(path, time.Date(2023, time.November, 14, 0, 0, 0, 0, time.UTC)); err == nil {
 		t.Fatal("countJevCalls on a truncated line = nil error, want error")
 	}
@@ -130,7 +130,7 @@ func TestDailyCapCountsExistingJournal(t *testing.T) {
 	d.Cfg.ScanBatch = 1
 
 	ts := d.Now().UTC().Format(time.RFC3339)
-	seedJournal(t, d.Cfg.JournalPath,
+	seedJournalLines(t, d.Cfg.JournalPath,
 		`{"ts":"`+ts+`","jev":{"choice":"buy"},"gate":{"passed":true}}`,
 		`{"ts":"`+ts+`","jev_called":true,"gate":{"reason":"bad_response"}}`,
 	)

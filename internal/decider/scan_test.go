@@ -13,9 +13,9 @@ import (
 	"github.com/jomakori/tickerlight/internal/marketdata"
 )
 
-// fakeBars is the scan's bar source. It records how many calls were in
+// fakeBarSource is the scan's bar source. It records how many calls were in
 // flight at once so the concurrency ceiling is measured, not assumed.
-type fakeBars struct {
+type fakeBarSource struct {
 	mu    sync.Mutex
 	calls int
 
@@ -27,7 +27,7 @@ type fakeBars struct {
 	holdFor  time.Duration
 }
 
-func (f *fakeBars) Bars(_ context.Context, symbol string) ([]marketdata.Bar, error) {
+func (f *fakeBarSource) Bars(_ context.Context, symbol string) ([]marketdata.Bar, error) {
 	f.mu.Lock()
 	f.calls++
 	f.inFlight++
@@ -53,16 +53,30 @@ func (f *fakeBars) Bars(_ context.Context, symbol string) ([]marketdata.Bar, err
 		// the chain, as a real feed would add its own context.
 		return nil, fmt.Errorf("feed %s: %w", symbol, marketdata.ErrNoBars)
 	}
-	return []marketdata.Bar{{Symbol: symbol, Close: 100}}, nil
+	// A short but complete series: the exit plan needs an ATR window and
+	// the screen needs two bars to compute a return.
+	bars := make([]marketdata.Bar, 30)
+	for i := range bars {
+		close := 100 + float64(i%3)
+		bars[i] = marketdata.Bar{
+			TS:     time.Unix(1_700_000_000, 0).UTC().Add(time.Duration(i) * 24 * time.Hour),
+			Open:   close,
+			High:   close + 1,
+			Low:    close - 1,
+			Close:  close,
+			Volume: 1_000_000,
+		}
+	}
+	return bars, nil
 }
 
-func (f *fakeBars) called() int {
+func (f *fakeBarSource) called() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
 }
 
-func (f *fakeBars) maxConcurrent() int {
+func (f *fakeBarSource) maxConcurrent() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.maxSeen
@@ -80,7 +94,7 @@ func fixtureUniverse() []string {
 
 // newScanDecider builds a decider over the fixture universe with all
 // state in a temp dir: journal, cursor, no network.
-func newScanDecider(t *testing.T, eng *fakeEngine, jev *fakeJev, bars marketdata.Source, batch int) *Decider {
+func newScanDecider(t *testing.T, eng *fakeEngine, jev *fakeJev, bars *fakeBarSource, batch int) *Decider {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := Defaults()
@@ -88,12 +102,16 @@ func newScanDecider(t *testing.T, eng *fakeEngine, jev *fakeJev, bars marketdata
 	cfg.ScanBatch = batch
 	cfg.JournalPath = filepath.Join(dir, "decisions.jsonl")
 	cfg.CursorPath = filepath.Join(dir, "cursor.json")
+	if bars == nil {
+		bars = &fakeBarSource{}
+	}
 	return &Decider{
-		Cfg:    cfg,
-		Engine: eng,
-		Jev:    jev,
-		Bars:   bars,
-		Now:    func() time.Time { return time.Unix(1_700_000_000, 0) },
+		Cfg:          cfg,
+		Engine:       eng,
+		Jev:          jev,
+		Bars:         bars.Bars,
+		IntradayBars: func(context.Context, string) ([]marketdata.Bar, error) { return fakeIntradayBarsUp(), nil },
+		Now:          func() time.Time { return time.Unix(1_700_000_000, 0) },
 	}
 }
 
@@ -118,7 +136,7 @@ func cursorIndex(t *testing.T, d *Decider) int {
 // without bars, so a full-universe pass yields eight evaluations, counts
 // the two skips, and wraps the cursor back to zero.
 func TestScanSkipsNoBarsSymbols(t *testing.T) {
-	bars := &fakeBars{noBars: map[string]bool{"S03": true, "S07": true}}
+	bars := &fakeBarSource{noBars: map[string]bool{"S03": true, "S07": true}}
 	eng := &fakeEngine{armed: true, quote: defaultQuote()}
 	jev := &fakeJev{answer: strongAnswer("hold")}
 	d := newScanDecider(t, eng, jev, bars, 10)
@@ -190,7 +208,7 @@ func TestScanResumesFromPersistedCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	restarted := &Decider{Cfg: first.Cfg, Engine: eng, Jev: jev, Now: first.Now}
+	restarted := &Decider{Cfg: first.Cfg, Engine: eng, Jev: jev, Bars: first.Bars, IntradayBars: first.IntradayBars, Now: first.Now}
 	entries := restarted.Tick(context.Background())
 	if got := entrySymbols(entries); got != "S06,S07,S08,S09" {
 		t.Fatalf("resumed batch = %s, want S06,S07,S08,S09", got)
@@ -206,7 +224,7 @@ func TestScanResumesFromPersistedCursor(t *testing.T) {
 func TestScanFetchFailureFailsClosed(t *testing.T) {
 	eng := &fakeEngine{armed: true, quote: defaultQuote(), quoteErrs: map[string]error{"S05": fmt.Errorf("dial tcp: timeout")}}
 	jev := &fakeJev{answer: strongAnswer("buy")}
-	d := newScanDecider(t, eng, jev, &fakeBars{noBars: map[string]bool{"S09": true}}, 10)
+	d := newScanDecider(t, eng, jev, &fakeBarSource{noBars: map[string]bool{"S09": true}}, 10)
 
 	entries := d.Tick(context.Background())
 
@@ -251,7 +269,7 @@ func TestScanAllSkippedStillJournals(t *testing.T) {
 	d := newScanDecider(t,
 		&fakeEngine{armed: true},
 		&fakeJev{answer: strongAnswer("buy")},
-		&fakeBars{noBars: all}, 10)
+		&fakeBarSource{noBars: all}, 10)
 
 	entries := d.Tick(context.Background())
 
@@ -270,7 +288,7 @@ func TestScanAllSkippedStillJournals(t *testing.T) {
 // TestScanBoundsConcurrency measures the in-flight ceiling rather than
 // trusting the semaphore: with a slow source every slot fills.
 func TestScanBoundsConcurrency(t *testing.T) {
-	bars := &fakeBars{holdFor: 2 * time.Millisecond}
+	bars := &fakeBarSource{holdFor: 2 * time.Millisecond}
 	eng := &fakeEngine{armed: true, quote: defaultQuote()}
 	jev := &fakeJev{answer: strongAnswer("hold")}
 	d := newScanDecider(t, eng, jev, bars, 10)
@@ -329,7 +347,7 @@ func TestScanCursorWriteFailureHolds(t *testing.T) {
 // TestScanGuardsStillShortCircuit: the batch scan must not weaken the
 // disarm/kill guards that run before it.
 func TestScanGuardsStillShortCircuit(t *testing.T) {
-	bars := &fakeBars{}
+	bars := &fakeBarSource{}
 	d := newScanDecider(t, &fakeEngine{armed: false}, &fakeJev{answer: strongAnswer("buy")}, bars, 4)
 
 	entries := d.Tick(context.Background())

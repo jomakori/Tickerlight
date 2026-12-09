@@ -9,6 +9,7 @@ package decider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -105,29 +106,27 @@ func (d *Decider) fetch(ctx context.Context, symbols []string) []scanResult {
 	return results
 }
 
-// fetchOne reads one symbol's bars (when a source is wired) and quote.
-// A symbol with no bars never reaches the quote call: there is nothing to
-// size against, and the venue would bill the read anyway.
+// fetchOne reads one symbol's bars and quote. A symbol with no bars never
+// reaches the quote call: there is nothing to size against, and the venue
+// would bill the read anyway.
 func (d *Decider) fetchOne(ctx context.Context, symbol string) scanResult {
 	r := scanResult{symbol: symbol}
-	if d.Bars != nil {
-		bars, err := d.Bars.Bars(ctx, symbol)
-		if err != nil {
-			if marketdata.IsNoBars(err) {
-				r.skip = true
-				return r
-			}
-			r.err = fmt.Errorf("bars: %w", err)
-			return r
-		}
-		// An empty slice with no error is the same skip condition: the
-		// source had nothing to say about this symbol.
-		if len(bars) == 0 {
+	bars, err := d.bars(ctx, symbol)
+	if err != nil {
+		if errors.Is(err, marketdata.ErrNoBars) {
 			r.skip = true
 			return r
 		}
-		r.bars = bars
+		r.err = fmt.Errorf("bars: %w", err)
+		return r
 	}
+	// An empty slice with no error is the same skip condition: the source
+	// had nothing to say about this symbol.
+	if len(bars) == 0 {
+		r.skip = true
+		return r
+	}
+	r.bars = bars
 	quote, err := d.Engine.Quote(ctx, symbol)
 	if err != nil {
 		r.err = fmt.Errorf("quote: %w", err)

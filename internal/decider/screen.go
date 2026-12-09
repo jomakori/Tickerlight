@@ -144,7 +144,7 @@ func scoreBars(symbol string, bars []marketdata.Bar) screenRow {
 	ordered := make([]marketdata.Bar, len(bars))
 	copy(ordered, bars)
 	sort.SliceStable(ordered, func(i, j int) bool {
-		return ordered[i].Start.Before(ordered[j].Start)
+		return ordered[i].TS.Before(ordered[j].TS)
 	})
 
 	last := ordered[len(ordered)-1]
