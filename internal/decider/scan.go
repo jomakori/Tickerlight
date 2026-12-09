@@ -31,9 +31,11 @@ const defaultScanBatch = 20
 type scanResult struct {
 	symbol string
 	quote  Quote
-	bars   int
-	skip   bool
-	err    error
+	// bars is the symbol's full bar set as fetched. The screen ranks
+	// from this, so the tick never re-reads a symbol it already has.
+	bars []marketdata.Bar
+	skip bool
+	err  error
 }
 
 // cursorPath is the configured cursor file, defaulted when unset so a
@@ -124,7 +126,7 @@ func (d *Decider) fetchOne(ctx context.Context, symbol string) scanResult {
 			r.skip = true
 			return r
 		}
-		r.bars = len(bars)
+		r.bars = bars
 	}
 	quote, err := d.Engine.Quote(ctx, symbol)
 	if err != nil {

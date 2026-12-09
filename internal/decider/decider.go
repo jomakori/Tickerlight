@@ -32,6 +32,9 @@ type Config struct {
 	// CursorPath is the persisted scan cursor. Empty means
 	// DefaultCursorPath.
 	CursorPath string
+	// LLMTopN is how many screen winners one tick sends on for a
+	// decision. Zero means defaultTopN.
+	LLMTopN int
 }
 
 // Defaults returns the production thresholds.
@@ -47,6 +50,7 @@ func Defaults() Config {
 		JournalPath:      "/data/decisions.jsonl",
 		ScanBatch:        defaultScanBatch,
 		CursorPath:       DefaultCursorPath,
+		LLMTopN:          defaultTopN,
 	}
 }
 
