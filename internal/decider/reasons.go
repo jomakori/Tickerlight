@@ -21,4 +21,8 @@ const (
 	// ReasonNoSymbols is a tick with an empty universe or a batch where
 	// every symbol was skipped.
 	ReasonNoSymbols = "no_symbols"
+	// ReasonLLMBudget is a tick that may not call Jev because the UTC
+	// day's call cap is spent, or because the journal that proves how
+	// much is spent could not be read. No Jev call, no order.
+	ReasonLLMBudget = "llm_budget"
 )

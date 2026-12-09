@@ -23,6 +23,7 @@ func main() {
 	journal := flag.String("journal", envString("DECIDER_JOURNAL", "/data/decisions.jsonl"), "append-only decision journal")
 	cursor := flag.String("cursor", envString("DECIDER_CURSOR", decider.DefaultCursorPath), "persisted scan cursor")
 	scanBatch := flag.Int("scan-batch", envIntDefault("DECIDER_SCAN_BATCH", decider.Defaults().ScanBatch), "symbols per scan")
+	llmDailyCap := flag.Int("llm-daily-cap", envIntDefault("DECIDER_LLM_DAILY_CAP", decider.Defaults().LLMDailyCap), "max Jev calls per UTC day")
 	once := flag.Bool("once", false, "run a single tick and exit")
 	flag.Parse()
 
@@ -31,6 +32,7 @@ func main() {
 	cfg.JournalPath = *journal
 	cfg.CursorPath = *cursor
 	cfg.ScanBatch = *scanBatch
+	cfg.LLMDailyCap = *llmDailyCap
 	if s := envString("DECIDER_SYMBOLS", ""); s != "" {
 		symbols, err := universe.Parse(s)
 		if err != nil {

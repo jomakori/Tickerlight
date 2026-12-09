@@ -35,6 +35,9 @@ type Config struct {
 	// LLMTopN is how many screen winners one tick sends on for a
 	// decision. Zero means defaultTopN.
 	LLMTopN int
+	// LLMDailyCap is the most Jev calls one UTC day may make, counted
+	// from the decisions journal. Zero means defaultDailyCap.
+	LLMDailyCap int
 }
 
 // Defaults returns the production thresholds.
@@ -51,6 +54,7 @@ func Defaults() Config {
 		ScanBatch:        defaultScanBatch,
 		CursorPath:       DefaultCursorPath,
 		LLMTopN:          defaultTopN,
+		LLMDailyCap:      defaultDailyCap,
 	}
 }
 
@@ -101,10 +105,14 @@ func Size(price float64, cfg Config) (float64, bool) {
 
 // Entry is one journal line.
 type Entry struct {
-	Time      string       `json:"ts"`
-	Symbol    string       `json:"symbol,omitempty"`
-	Quote     *QuoteRecord `json:"quote,omitempty"`
-	Jev       *JevRecord   `json:"jev,omitempty"`
+	Time   string       `json:"ts"`
+	Symbol string       `json:"symbol,omitempty"`
+	Quote  *QuoteRecord `json:"quote,omitempty"`
+	Jev    *JevRecord   `json:"jev,omitempty"`
+	// JevCalled records that a Jev call was attempted, whether or not it
+	// returned a usable answer. The daily call cap counts every attempt,
+	// so a call that failed still spends its budget.
+	JevCalled bool         `json:"jev_called,omitempty"`
 	Gate      Gate         `json:"gate"`
 	Order     *OrderRecord `json:"order,omitempty"`
 	LatencyMS int64        `json:"latency_ms"`
@@ -177,6 +185,10 @@ type scanCounts struct {
 // yields a single hold entry and no order. A symbol the venue has no bars
 // for, or whose bars/quote fetch failed, is never evaluated — it is
 // counted in scan_failed and skipped.
+//
+// The daily Jev cap is a guard too: once the UTC day's calls are spent
+// (or the journal that proves it cannot be read) the tick holds on
+// llm_budget without fetching, calling Jev, or ordering.
 func (d *Decider) Tick(ctx context.Context) []Entry {
 	start := d.now()
 	stamp := start.UTC().Format(time.RFC3339)
@@ -199,6 +211,18 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 	}
 	if kill.Killed {
 		return hold(ReasonKilled, "")
+	}
+
+	// Read the day's Jev tally before anything is fetched. A journal that
+	// cannot be read holds the tick: without the tally there is no way to
+	// know whether this call would be one too many.
+	spent, err := countJevCalls(d.Cfg.JournalPath, start)
+	if err != nil {
+		return hold(ReasonLLMBudget, "journal: "+err.Error())
+	}
+	budget := &jevBudget{cap: d.dailyCap(), spent: spent}
+	if !budget.available() {
+		return hold(ReasonLLMBudget, "")
 	}
 
 	if len(d.Cfg.Symbols) == 0 {
@@ -253,7 +277,7 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 			e.ScanTotal, e.ScanFailed = counts.total, counts.failed
 			entries = append(entries, d.finish(e, start))
 		default:
-			entries = append(entries, d.decide(ctx, start, stamp, r, acct, positions, caps, counts))
+			entries = append(entries, d.decide(ctx, start, stamp, r, acct, positions, caps, counts, budget))
 		}
 	}
 	if len(entries) == 0 {
@@ -266,8 +290,9 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 
 // decide takes one priced symbol through Jev, the gate, sizing, the
 // engine's order call, and the journal. Any failure returns a held entry:
-// no path here places an order after an error.
-func (d *Decider) decide(ctx context.Context, start time.Time, stamp string, r scanResult, acct Account, positions []Position, caps CapsStatus, counts scanCounts) Entry {
+// no path here places an order after an error. A symbol that arrives after
+// the day's Jev cap is spent is journalled on llm_budget and never called.
+func (d *Decider) decide(ctx context.Context, start time.Time, stamp string, r scanResult, acct Account, positions []Position, caps CapsStatus, counts scanCounts, budget *jevBudget) Entry {
 	quote := r.quote
 	e := Entry{Time: stamp, Symbol: r.symbol}
 	e.ScanTotal, e.ScanFailed = counts.total, counts.failed
@@ -291,6 +316,15 @@ func (d *Decider) decide(ctx context.Context, start time.Time, stamp string, r s
 			"mode":                  caps.Mode,
 		},
 	}
+	// Spend the call before making it. A batch can carry more candidates
+	// than the day has calls left, so the cap is checked again here, not
+	// only once per tick.
+	if !budget.available() {
+		e.Gate.Reason = ReasonLLMBudget
+		return d.finish(e, start)
+	}
+	budget.spend()
+	e.JevCalled = true
 	answer, err := d.Jev.Decide(ctx, state)
 	if err != nil {
 		e.Gate.Reason = ReasonJevError
