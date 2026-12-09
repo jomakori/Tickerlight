@@ -18,6 +18,7 @@ import (
 	"github.com/jomakori/tickerlight/internal/exits"
 	"github.com/jomakori/tickerlight/internal/marketdata"
 	"github.com/jomakori/tickerlight/internal/montecarlo"
+	"github.com/jomakori/tickerlight/internal/universe"
 )
 
 // minCalibrationSamples is the fewest usable journal samples EvaluateWith
@@ -44,13 +45,25 @@ type Config struct {
 	// whose simulated win rate or expected value falls short is refused.
 	MCMinPWin float64
 	MCMinEV   float64
+	// ScanBatch is how many symbols one tick scans before the cursor
+	// moves on. Zero means defaultScanBatch.
+	ScanBatch int
+	// CursorPath is the persisted scan cursor. Empty means
+	// DefaultCursorPath.
+	CursorPath string
+	// LLMTopN is how many screen winners one tick sends on for a
+	// decision. Zero means defaultTopN.
+	LLMTopN int
+	// LLMDailyCap is the most Jev calls one UTC day may make, counted
+	// from the decisions journal. Zero means defaultDailyCap.
+	LLMDailyCap int
 }
 
 // Defaults returns the production thresholds.
 func Defaults() Config {
 	return Config{
 		Interval:                 15 * time.Minute,
-		Symbols:                  []string{"AAPL", "MSFT", "SPY", "QQQ"},
+		Symbols:                  universe.SP500(),
 		PerOrderCapCents:         5000,
 		MaxQtyPerSymbol:          25,
 		MinProbability:           0.52,
@@ -60,6 +73,10 @@ func Defaults() Config {
 		JournalPath:              "/data/decisions.jsonl",
 		MCMinPWin:                0.55,
 		MCMinEV:                  0.0,
+		ScanBatch:                defaultScanBatch,
+		CursorPath:               DefaultCursorPath,
+		LLMTopN:                  defaultTopN,
+		LLMDailyCap:              defaultDailyCap,
 	}
 }
 
@@ -145,6 +162,16 @@ type Entry struct {
 	MC        *MCRecord       `json:"mc,omitempty"`
 	LatencyMS int64           `json:"latency_ms"`
 	Error     string          `json:"error,omitempty"`
+	// JevCalled records that a Jev call was attempted, whether or not it
+	// returned a usable answer. The daily call cap counts every attempt,
+	// so a call that failed still spends its budget.
+	JevCalled bool `json:"jev_called,omitempty"`
+	// ScanTotal and ScanFailed describe the batch this decision came from:
+	// how many symbols the tick scanned, and how many produced no
+	// evaluation (no bars, or a failed fetch). They are on every line so
+	// the journal alone shows how much of the universe a tick covered.
+	ScanTotal  int `json:"scan_total"`
+	ScanFailed int `json:"scan_failed"`
 }
 
 // ExitPlanRecord is the exit-plan portion of a buy's journal line.
@@ -190,7 +217,8 @@ type OrderRecord struct {
 	BrokerReached bool    `json:"broker_reached"`
 }
 
-// Decider runs one symbol per tick, rotating through the symbol list.
+// Decider scans the universe in batches from a persisted cursor and
+// evaluates every symbol the batch could price.
 type Decider struct {
 	Cfg    Config
 	Engine Engine
@@ -204,7 +232,6 @@ type Decider struct {
 	// marketdata.Intraday over marketDataClient; tests inject a fake.
 	IntradayBars BarsFunc
 	Now          func() time.Time
-	next         int
 }
 
 // BarsFunc fetches bars (daily or intraday) for a symbol.
@@ -225,6 +252,12 @@ func (d *Decider) now() time.Time {
 	return time.Now()
 }
 
+// scanCounts is the batch shape every journal line carries.
+type scanCounts struct {
+	total  int
+	failed int
+}
+
 // bars fetches the daily bars for symbol, via d.Bars when set.
 func (d *Decider) bars(ctx context.Context, symbol string) ([]marketdata.Bar, error) {
 	if d.Bars != nil {
@@ -242,66 +275,128 @@ func (d *Decider) intradayBars(ctx context.Context, symbol string) ([]marketdata
 	return marketdata.Intraday(ctx, marketDataClient, symbol, "15m", 30*26)
 }
 
-// NextSymbol returns the symbol for this tick and advances the rotation.
-func (d *Decider) NextSymbol() string {
-	if len(d.Cfg.Symbols) == 0 {
-		return ""
-	}
-	s := d.Cfg.Symbols[d.next%len(d.Cfg.Symbols)]
-	d.next++
-	return s
-}
-
-// Tick performs one decision cycle and returns the journal entry it wrote.
-func (d *Decider) Tick(ctx context.Context) Entry {
+// Tick scans the next batch of the universe and returns every journal
+// entry it wrote, oldest first.
+//
+// Guards run first and stay fail-closed: a disarmed engine, a tripped kill
+// switch, an unreadable cursor, or a failed account/positions/caps read
+// yields a single hold entry and no order. A symbol the venue has no bars
+// for, or whose bars/quote fetch failed, is never evaluated — it is
+// counted in scan_failed and skipped.
+//
+// The daily Jev cap is a guard too: once the UTC day's calls are spent
+// (or the journal that proves it cannot be read) the tick holds on
+// llm_budget without fetching, calling Jev, or ordering.
+func (d *Decider) Tick(ctx context.Context) []Entry {
 	start := d.now()
-	e := Entry{Time: start.UTC().Format(time.RFC3339)}
+	stamp := start.UTC().Format(time.RFC3339)
+
+	hold := func(reason, errText string) []Entry {
+		e := Entry{Time: stamp, Gate: Gate{Reason: reason}, Error: errText}
+		return []Entry{d.finish(e, start)}
+	}
 
 	d.Supervise(ctx)
 
 	arm, err := d.Engine.ArmState(ctx)
 	if err != nil {
-		e.Gate.Reason = ReasonJevError
-		e.Error = "arm_state: " + err.Error()
-		return d.finish(e, start)
+		return hold(ReasonJevError, "arm_state: "+err.Error())
 	}
 	if !arm.Armed {
-		e.Gate.Reason = ReasonNotArmed
-		return d.finish(e, start)
+		return hold(ReasonNotArmed, "")
 	}
 	kill, err := d.Engine.KillState(ctx)
 	if err != nil {
-		e.Gate.Reason = ReasonJevError
-		e.Error = "kill_status: " + err.Error()
-		return d.finish(e, start)
+		return hold(ReasonJevError, "kill_status: "+err.Error())
 	}
 	if kill.Killed {
-		e.Gate.Reason = ReasonKilled
-		return d.finish(e, start)
+		return hold(ReasonKilled, "")
 	}
 
-	symbol := d.NextSymbol()
-	e.Symbol = symbol
+	// Read the day's Jev tally before anything is fetched. A journal that
+	// cannot be read holds the tick: without the tally there is no way to
+	// know whether this call would be one too many.
+	spent, err := countJevCalls(d.Cfg.JournalPath, start)
+	if err != nil {
+		return hold(ReasonLLMBudget, "journal: "+err.Error())
+	}
+	budget := &jevBudget{cap: d.dailyCap(), spent: spent}
+	if !budget.available() {
+		return hold(ReasonLLMBudget, "")
+	}
+
+	if len(d.Cfg.Symbols) == 0 {
+		return hold(ReasonNoSymbols, "")
+	}
+	startIndex, err := readCursor(d.cursorPath())
+	if err != nil {
+		return hold(ReasonCursorError, "cursor: "+err.Error())
+	}
+	symbols := d.batchSymbols(startIndex)
+	if len(symbols) == 0 {
+		return hold(ReasonNoSymbols, "")
+	}
+
+	results := d.fetch(ctx, symbols)
+	failed := 0
+	for _, r := range results {
+		if r.skip || r.err != nil {
+			failed++
+		}
+	}
+	counts := scanCounts{total: len(symbols), failed: failed}
+
+	// Persist the cursor before any order leaves the process. If the write
+	// fails the tick holds: trading a batch whose position cannot be
+	// recorded would let a restart re-scan it while its orders are already
+	// out.
+	if err := writeCursor(d.cursorPath(), nextCursor(startIndex, len(symbols), len(d.Cfg.Symbols))); err != nil {
+		return hold(ReasonCursorError, "cursor: "+err.Error())
+	}
+
 	acct, err := d.Engine.Account(ctx)
 	if err != nil {
-		e.Error = "account: " + err.Error()
-		return d.finish(e, start)
+		return hold("", "account: "+err.Error())
 	}
 	positions, err := d.Engine.Positions(ctx)
 	if err != nil {
-		e.Error = "positions: " + err.Error()
-		return d.finish(e, start)
+		return hold("", "positions: "+err.Error())
 	}
 	caps, err := d.Engine.CapsStatus(ctx)
 	if err != nil {
-		e.Error = "caps_status: " + err.Error()
-		return d.finish(e, start)
+		return hold("", "caps_status: "+err.Error())
 	}
-	quote, err := d.Engine.Quote(ctx, symbol)
-	if err != nil {
-		e.Error = "quote: " + err.Error()
-		return d.finish(e, start)
+
+	entries := make([]Entry, 0, len(results))
+	for _, r := range results {
+		switch {
+		case r.skip:
+			continue
+		case r.err != nil:
+			e := Entry{Time: stamp, Symbol: r.symbol, Gate: Gate{Reason: ReasonFetchError}, Error: r.err.Error()}
+			e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+			entries = append(entries, d.finish(e, start))
+		default:
+			entries = append(entries, d.decide(ctx, start, stamp, r, acct, positions, caps, counts, budget))
+		}
 	}
+	if len(entries) == 0 {
+		e := Entry{Time: stamp, Gate: Gate{Reason: ReasonNoSymbols}}
+		e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+		entries = append(entries, d.finish(e, start))
+	}
+	return entries
+}
+
+// decide takes one priced symbol through Jev, the gate, sizing, the
+// engine's order call, and the journal. Any failure returns a held entry:
+// no path here places an order after an error. A symbol that arrives after
+// the day's Jev cap is spent is journalled on llm_budget and never called.
+func (d *Decider) decide(ctx context.Context, start time.Time, stamp string, r scanResult, acct Account, positions []Position, caps CapsStatus, counts scanCounts, budget *jevBudget) Entry {
+	quote := r.quote
+	e := Entry{Time: stamp, Symbol: r.symbol}
+	e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+
 	change := 0.0
 	if quote.PrevClose > 0 {
 		change = (quote.Last - quote.PrevClose) / quote.PrevClose * 100
@@ -310,7 +405,7 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 
 	state := map[string]any{
 		"now":       e.Time,
-		"symbol":    symbol,
+		"symbol":    r.symbol,
 		"quote":     map[string]any{"bid": quote.Bid, "ask": quote.Ask, "last": quote.Last, "prev_close": quote.PrevClose, "change_pct": change},
 		"account":   map[string]any{"equity_usd": acct.Equity, "cash_usd": acct.Cash, "buying_power_usd": acct.BuyingPower},
 		"positions": positionState(positions),
@@ -321,6 +416,15 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 			"mode":                  caps.Mode,
 		},
 	}
+	// Spend the call before making it. A batch can carry more candidates
+	// than the day has calls left, so the cap is checked again here, not
+	// only once per tick.
+	if !budget.available() {
+		e.Gate.Reason = ReasonLLMBudget
+		return d.finish(e, start)
+	}
+	budget.spend()
+	e.JevCalled = true
 	answer, err := d.Jev.Decide(ctx, state)
 	if err != nil {
 		e.Gate.Reason = ReasonJevError
@@ -362,12 +466,16 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 		return d.finish(e, start)
 	}
 
+	bars := r.bars
 	if answer.Choice == "buy" {
-		bars, err := d.bars(ctx, symbol)
-		if err != nil {
-			e.Gate = Gate{Reason: ReasonNoExitPlan}
-			e.Error = "bars: " + err.Error()
-			return d.finish(e, start)
+		if len(bars) == 0 {
+			if fetched, err := d.bars(ctx, r.symbol); err != nil {
+				e.Gate = Gate{Reason: ReasonNoExitPlan}
+				e.Error = "bars: " + err.Error()
+				return d.finish(e, start)
+			} else {
+				bars = fetched
+			}
 		}
 		plan, err := exits.PlanFor(bars, quote.Last, defaultExitParams)
 		if err != nil {
@@ -378,7 +486,7 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 		e.ExitPlan = &ExitPlanRecord{Stop: plan.Stop, Target: plan.Target, ATR: plan.ATR}
 
 		// Monte Carlo pre-trade gate: fail closed on any data or sim error.
-		mcBars, err := d.intradayBars(ctx, symbol)
+		mcBars, err := d.intradayBars(ctx, r.symbol)
 		if err != nil {
 			e.Gate = Gate{Reason: ReasonMonteCarlo}
 			e.Error = "montecarlo bars: " + err.Error()
@@ -387,7 +495,7 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 		mcCfg := montecarlo.DefaultConfig()
 		mcCfg.MinPWin = d.Cfg.MCMinPWin
 		mcCfg.MinEV = d.Cfg.MCMinEV
-		mcCfg.Seed = montecarlo.SeedFor(symbol, start)
+		mcCfg.Seed = montecarlo.SeedFor(r.symbol, start)
 		mc, err := montecarlo.Simulate(mcBars, plan, quote.Last, mcCfg)
 		if err != nil {
 			e.Gate = Gate{Reason: ReasonMonteCarlo}
@@ -403,7 +511,7 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 
 	e.Order = &OrderRecord{Qty: qty, Status: "submitted"}
 	result, err := d.Engine.PlaceOrder(ctx, PlaceOrderRequest{
-		Symbol:    symbol,
+		Symbol:    r.symbol,
 		Side:      answer.Choice,
 		Qty:       qty,
 		OrderType: "market",
