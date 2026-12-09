@@ -12,4 +12,13 @@ const (
 	ReasonJevError      = "jev_error"
 	ReasonBadResponse   = "bad_response"
 	ReasonSizeInvalid   = "size_invalid"
+	// ReasonFetchError is a symbol whose bars or quote could not be read.
+	// The scan counts it as failed and evaluates nothing for it.
+	ReasonFetchError = "fetch_error"
+	// ReasonCursorError is an unreadable or unwritable scan cursor. The
+	// tick holds rather than trading a batch it cannot record.
+	ReasonCursorError = "cursor_error"
+	// ReasonNoSymbols is a tick with an empty universe or a batch where
+	// every symbol was skipped.
+	ReasonNoSymbols = "no_symbols"
 )

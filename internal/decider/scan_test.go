@@ -1,0 +1,346 @@
+package decider
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jomakori/tickerlight/internal/marketdata"
+)
+
+// fakeBars is the scan's bar source. It records how many calls were in
+// flight at once so the concurrency ceiling is measured, not assumed.
+type fakeBars struct {
+	mu    sync.Mutex
+	calls int
+
+	noBars map[string]bool
+	errs   map[string]error
+
+	inFlight int
+	maxSeen  int
+	holdFor  time.Duration
+}
+
+func (f *fakeBars) Bars(_ context.Context, symbol string) ([]marketdata.Bar, error) {
+	f.mu.Lock()
+	f.calls++
+	f.inFlight++
+	if f.inFlight > f.maxSeen {
+		f.maxSeen = f.inFlight
+	}
+	hold := f.holdFor
+	f.mu.Unlock()
+
+	if hold > 0 {
+		time.Sleep(hold)
+	}
+
+	f.mu.Lock()
+	f.inFlight--
+	f.mu.Unlock()
+
+	if err, ok := f.errs[symbol]; ok {
+		return nil, err
+	}
+	if f.noBars[symbol] {
+		// Wrapped on purpose: the decider must read ErrNoBars through
+		// the chain, as a real feed would add its own context.
+		return nil, fmt.Errorf("feed %s: %w", symbol, marketdata.ErrNoBars)
+	}
+	return []marketdata.Bar{{Symbol: symbol, Close: 100}}, nil
+}
+
+func (f *fakeBars) called() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeBars) maxConcurrent() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxSeen
+}
+
+// fixtureUniverse is ten names so a batch of ten is the whole list and a
+// batch of four wraps three times before repeating.
+func fixtureUniverse() []string {
+	out := make([]string, 10)
+	for i := range out {
+		out[i] = fmt.Sprintf("S%02d", i)
+	}
+	return out
+}
+
+// newScanDecider builds a decider over the fixture universe with all
+// state in a temp dir: journal, cursor, no network.
+func newScanDecider(t *testing.T, eng *fakeEngine, jev *fakeJev, bars marketdata.Source, batch int) *Decider {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := Defaults()
+	cfg.Symbols = fixtureUniverse()
+	cfg.ScanBatch = batch
+	cfg.JournalPath = filepath.Join(dir, "decisions.jsonl")
+	cfg.CursorPath = filepath.Join(dir, "cursor.json")
+	return &Decider{
+		Cfg:    cfg,
+		Engine: eng,
+		Jev:    jev,
+		Bars:   bars,
+		Now:    func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
+}
+
+func entrySymbols(entries []Entry) string {
+	symbols := make([]string, 0, len(entries))
+	for _, e := range entries {
+		symbols = append(symbols, e.Symbol)
+	}
+	return strings.Join(symbols, ",")
+}
+
+func cursorIndex(t *testing.T, d *Decider) int {
+	t.Helper()
+	index, err := readCursor(d.Cfg.CursorPath)
+	if err != nil {
+		t.Fatalf("read cursor: %v", err)
+	}
+	return index
+}
+
+// TestScanSkipsNoBarsSymbols is the ticket's fixture: ten symbols, two
+// without bars, so a full-universe pass yields eight evaluations, counts
+// the two skips, and wraps the cursor back to zero.
+func TestScanSkipsNoBarsSymbols(t *testing.T) {
+	bars := &fakeBars{noBars: map[string]bool{"S03": true, "S07": true}}
+	eng := &fakeEngine{armed: true, quote: defaultQuote()}
+	jev := &fakeJev{answer: strongAnswer("hold")}
+	d := newScanDecider(t, eng, jev, bars, 10)
+
+	entries := d.Tick(context.Background())
+
+	if len(entries) != 8 {
+		t.Fatalf("evaluations = %d, want 8 (%s)", len(entries), entrySymbols(entries))
+	}
+	wantSymbols := "S00,S01,S02,S04,S05,S06,S08,S09"
+	if got := entrySymbols(entries); got != wantSymbols {
+		t.Fatalf("evaluated %s, want %s", got, wantSymbols)
+	}
+	for _, e := range entries {
+		if e.ScanTotal != 10 || e.ScanFailed != 2 {
+			t.Fatalf("%s scan = %d/%d, want 10/2", e.Symbol, e.ScanTotal, e.ScanFailed)
+		}
+	}
+	if jev.calls != 8 {
+		t.Errorf("jev calls = %d, want 8 (a skipped symbol is never evaluated)", jev.calls)
+	}
+	// A symbol with no bars must not be quoted: nothing to size against.
+	if quoted := eng.symbolsQuoted(); len(quoted) != 8 || quoted[2] == "S03" {
+		t.Errorf("quoted = %v, want the eight priced symbols", quoted)
+	}
+	if eng.orderCalls != 0 {
+		t.Errorf("orders = %d, want 0 on hold answers", eng.orderCalls)
+	}
+	if got := cursorIndex(t, d); got != 0 {
+		t.Errorf("cursor = %d, want 0 after a full-universe batch", got)
+	}
+}
+
+// TestScanCursorAdvancesByBatchAndWraps pins the cursor arithmetic: it
+// moves by the batch size, not by the survivor count, and wraps.
+func TestScanCursorAdvancesByBatchAndWraps(t *testing.T) {
+	eng := &fakeEngine{armed: true, quote: defaultQuote()}
+	jev := &fakeJev{answer: strongAnswer("hold")}
+	d := newScanDecider(t, eng, jev, nil, 4)
+
+	cases := []struct {
+		symbols string
+		cursor  int
+	}{
+		{"S00,S01,S02,S03", 4},
+		{"S04,S05,S06,S07", 8},
+		{"S08,S09,S00,S01", 2},
+		{"S02,S03,S04,S05", 6},
+	}
+	for i, tc := range cases {
+		entries := d.Tick(context.Background())
+		if got := entrySymbols(entries); got != tc.symbols {
+			t.Fatalf("tick %d symbols = %s, want %s", i+1, got, tc.symbols)
+		}
+		if got := cursorIndex(t, d); got != tc.cursor {
+			t.Fatalf("tick %d cursor = %d, want %d", i+1, got, tc.cursor)
+		}
+	}
+}
+
+// TestScanResumesFromPersistedCursor proves the cursor survives a process
+// restart: a second Decider built from the same config picks up mid-list
+// instead of restarting at the head.
+func TestScanResumesFromPersistedCursor(t *testing.T) {
+	eng := &fakeEngine{armed: true, quote: defaultQuote()}
+	jev := &fakeJev{answer: strongAnswer("hold")}
+	first := newScanDecider(t, eng, jev, nil, 4)
+	if err := writeCursor(first.Cfg.CursorPath, 6); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := &Decider{Cfg: first.Cfg, Engine: eng, Jev: jev, Now: first.Now}
+	entries := restarted.Tick(context.Background())
+	if got := entrySymbols(entries); got != "S06,S07,S08,S09" {
+		t.Fatalf("resumed batch = %s, want S06,S07,S08,S09", got)
+	}
+	if got := cursorIndex(t, restarted); got != 0 {
+		t.Fatalf("cursor = %d, want 0 after wrapping", got)
+	}
+}
+
+// TestScanFetchFailureFailsClosed: a symbol whose quote fails is counted
+// and journalled with fetch_error, and no order is placed for it — the
+// failure closes that symbol only, never the healthy members of the batch.
+func TestScanFetchFailureFailsClosed(t *testing.T) {
+	eng := &fakeEngine{armed: true, quote: defaultQuote(), quoteErrs: map[string]error{"S05": fmt.Errorf("dial tcp: timeout")}}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	d := newScanDecider(t, eng, jev, &fakeBars{noBars: map[string]bool{"S09": true}}, 10)
+
+	entries := d.Tick(context.Background())
+
+	if len(entries) != 9 {
+		t.Fatalf("entries = %d, want 9 (%s)", len(entries), entrySymbols(entries))
+	}
+	var failed *Entry
+	for i := range entries {
+		if entries[i].Symbol == "S05" {
+			failed = &entries[i]
+		}
+	}
+	if failed == nil {
+		t.Fatal("no entry for the symbol whose quote failed")
+	}
+	if failed.Gate.Reason != ReasonFetchError || failed.Gate.Passed || failed.Order != nil {
+		t.Fatalf("S05 entry = %+v, want reason %q and no order", failed, ReasonFetchError)
+	}
+	if failed.ScanTotal != 10 || failed.ScanFailed != 2 {
+		t.Errorf("S05 scan = %d/%d, want 10/2", failed.ScanTotal, failed.ScanFailed)
+	}
+	for _, symbol := range eng.orderedSymbols() {
+		if symbol == "S05" || symbol == "S09" {
+			t.Fatalf("order placed for %s, want none for a symbol that failed to price", symbol)
+		}
+	}
+	if eng.orderCalls != 8 {
+		t.Errorf("orders = %d, want 8 (one per priced symbol)", eng.orderCalls)
+	}
+	if got, _ := eng.callCounts(); got != 9 {
+		t.Errorf("quote calls = %d, want 9 (no retry of the failed symbol)", got)
+	}
+}
+
+// TestScanAllSkippedStillJournals: a batch with nothing to evaluate still
+// records the scan shape, so a silent universe outage is visible.
+func TestScanAllSkippedStillJournals(t *testing.T) {
+	all := map[string]bool{}
+	for _, s := range fixtureUniverse() {
+		all[s] = true
+	}
+	d := newScanDecider(t,
+		&fakeEngine{armed: true},
+		&fakeJev{answer: strongAnswer("buy")},
+		&fakeBars{noBars: all}, 10)
+
+	entries := d.Tick(context.Background())
+
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1 summary entry", len(entries))
+	}
+	e := entries[0]
+	if e.Gate.Reason != ReasonNoSymbols || e.ScanTotal != 10 || e.ScanFailed != 10 {
+		t.Fatalf("summary = %+v, want reason %q with 10/10", e, ReasonNoSymbols)
+	}
+	if e.Jev != nil || e.Order != nil {
+		t.Error("summary entry carries a decision, want none")
+	}
+}
+
+// TestScanBoundsConcurrency measures the in-flight ceiling rather than
+// trusting the semaphore: with a slow source every slot fills.
+func TestScanBoundsConcurrency(t *testing.T) {
+	bars := &fakeBars{holdFor: 2 * time.Millisecond}
+	eng := &fakeEngine{armed: true, quote: defaultQuote()}
+	jev := &fakeJev{answer: strongAnswer("hold")}
+	d := newScanDecider(t, eng, jev, bars, 10)
+
+	d.Tick(context.Background())
+
+	if got := bars.maxConcurrent(); got > scanConcurrency {
+		t.Fatalf("max in flight = %d, want <= %d", got, scanConcurrency)
+	}
+	if got := bars.maxConcurrent(); got < 2 {
+		t.Fatalf("max in flight = %d, want the batch to run in parallel", got)
+	}
+	if got := bars.called(); got != 10 {
+		t.Fatalf("bar calls = %d, want 10", got)
+	}
+}
+
+// TestScanCorruptCursorHolds: an unreadable cursor must not silently
+// restart at zero and must not trade.
+func TestScanCorruptCursorHolds(t *testing.T) {
+	eng := &fakeEngine{armed: true, quote: defaultQuote()}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	d := newScanDecider(t, eng, jev, nil, 4)
+	if err := os.WriteFile(d.Cfg.CursorPath, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := d.Tick(context.Background())
+
+	if len(entries) != 1 || entries[0].Gate.Reason != ReasonCursorError {
+		t.Fatalf("entries = %+v, want one %q entry", entries, ReasonCursorError)
+	}
+	if jev.calls != 0 || eng.orderCalls != 0 {
+		t.Errorf("jev calls = %d, orders = %d, want 0/0", jev.calls, eng.orderCalls)
+	}
+}
+
+// TestScanCursorWriteFailureHolds: if the cursor directory is gone the
+// tick holds before evaluating, so a restart cannot replay traded symbols.
+func TestScanCursorWriteFailureHolds(t *testing.T) {
+	eng := &fakeEngine{armed: true, quote: defaultQuote()}
+	jev := &fakeJev{answer: strongAnswer("buy")}
+	d := newScanDecider(t, eng, jev, nil, 4)
+	d.Cfg.CursorPath = filepath.Join(t.TempDir(), "missing-dir", "cursor.json")
+
+	entries := d.Tick(context.Background())
+
+	if len(entries) != 1 || entries[0].Gate.Reason != ReasonCursorError {
+		t.Fatalf("entries = %+v, want one %q entry", entries, ReasonCursorError)
+	}
+	if jev.calls != 0 || eng.orderCalls != 0 {
+		t.Errorf("jev calls = %d, orders = %d, want 0/0", jev.calls, eng.orderCalls)
+	}
+}
+
+// TestScanGuardsStillShortCircuit: the batch scan must not weaken the
+// disarm/kill guards that run before it.
+func TestScanGuardsStillShortCircuit(t *testing.T) {
+	bars := &fakeBars{}
+	d := newScanDecider(t, &fakeEngine{armed: false}, &fakeJev{answer: strongAnswer("buy")}, bars, 4)
+
+	entries := d.Tick(context.Background())
+
+	if len(entries) != 1 || entries[0].Gate.Reason != ReasonNotArmed {
+		t.Fatalf("entries = %+v, want one %q entry", entries, ReasonNotArmed)
+	}
+	if bars.called() != 0 {
+		t.Errorf("bar calls = %d, want 0 while disarmed", bars.called())
+	}
+	if got := cursorIndex(t, d); got != 0 {
+		t.Errorf("cursor = %d, want 0 when the tick never scanned", got)
+	}
+}

@@ -12,6 +12,8 @@ import (
 	"math"
 	"os"
 	"time"
+
+	"github.com/jomakori/tickerlight/internal/marketdata"
 )
 
 // Config is the decider's whole runtime configuration.
@@ -24,6 +26,12 @@ type Config struct {
 	MinSetupScore    float64
 	MaxRisk          float64
 	JournalPath      string
+	// ScanBatch is how many symbols one tick scans before the cursor
+	// moves on. Zero means defaultScanBatch.
+	ScanBatch int
+	// CursorPath is the persisted scan cursor. Empty means
+	// DefaultCursorPath.
+	CursorPath string
 }
 
 // Defaults returns the production thresholds.
@@ -37,6 +45,8 @@ func Defaults() Config {
 		MinSetupScore:    0.5,
 		MaxRisk:          0.35,
 		JournalPath:      "/data/decisions.jsonl",
+		ScanBatch:        defaultScanBatch,
+		CursorPath:       DefaultCursorPath,
 	}
 }
 
@@ -95,6 +105,12 @@ type Entry struct {
 	Order     *OrderRecord `json:"order,omitempty"`
 	LatencyMS int64        `json:"latency_ms"`
 	Error     string       `json:"error,omitempty"`
+	// ScanTotal and ScanFailed describe the batch this decision came from:
+	// how many symbols the tick scanned, and how many produced no
+	// evaluation (no bars, or a failed fetch). They are on every line so
+	// the journal alone shows how much of the universe a tick covered.
+	ScanTotal  int `json:"scan_total"`
+	ScanFailed int `json:"scan_failed"`
 }
 
 // QuoteRecord is the quote portion of a journal line.
@@ -124,13 +140,16 @@ type OrderRecord struct {
 	BrokerReached bool    `json:"broker_reached"`
 }
 
-// Decider runs one symbol per tick, rotating through the symbol list.
+// Decider scans the universe in batches from a persisted cursor and
+// evaluates every symbol the batch could price.
 type Decider struct {
 	Cfg    Config
 	Engine Engine
 	Jev    Caller
-	Now    func() time.Time
-	next   int
+	// Bars is the bar source the scan gates on. Nil means every symbol
+	// in the batch is evaluated without a bar check.
+	Bars marketdata.Source
+	Now  func() time.Time
 }
 
 func (d *Decider) now() time.Time {
@@ -140,64 +159,115 @@ func (d *Decider) now() time.Time {
 	return time.Now()
 }
 
-// NextSymbol returns the symbol for this tick and advances the rotation.
-func (d *Decider) NextSymbol() string {
-	if len(d.Cfg.Symbols) == 0 {
-		return ""
-	}
-	s := d.Cfg.Symbols[d.next%len(d.Cfg.Symbols)]
-	d.next++
-	return s
+// scanCounts is the batch shape every journal line carries.
+type scanCounts struct {
+	total  int
+	failed int
 }
 
-// Tick performs one decision cycle and returns the journal entry it wrote.
-func (d *Decider) Tick(ctx context.Context) Entry {
+// Tick scans the next batch of the universe and returns every journal
+// entry it wrote, oldest first.
+//
+// Guards run first and stay fail-closed: a disarmed engine, a tripped kill
+// switch, an unreadable cursor, or a failed account/positions/caps read
+// yields a single hold entry and no order. A symbol the venue has no bars
+// for, or whose bars/quote fetch failed, is never evaluated — it is
+// counted in scan_failed and skipped.
+func (d *Decider) Tick(ctx context.Context) []Entry {
 	start := d.now()
-	e := Entry{Time: start.UTC().Format(time.RFC3339)}
+	stamp := start.UTC().Format(time.RFC3339)
+
+	hold := func(reason, errText string) []Entry {
+		e := Entry{Time: stamp, Gate: Gate{Reason: reason}, Error: errText}
+		return []Entry{d.finish(e, start)}
+	}
 
 	arm, err := d.Engine.ArmState(ctx)
 	if err != nil {
-		e.Gate.Reason = ReasonJevError
-		e.Error = "arm_state: " + err.Error()
-		return d.finish(e, start)
+		return hold(ReasonJevError, "arm_state: "+err.Error())
 	}
 	if !arm.Armed {
-		e.Gate.Reason = ReasonNotArmed
-		return d.finish(e, start)
+		return hold(ReasonNotArmed, "")
 	}
 	kill, err := d.Engine.KillState(ctx)
 	if err != nil {
-		e.Gate.Reason = ReasonJevError
-		e.Error = "kill_status: " + err.Error()
-		return d.finish(e, start)
+		return hold(ReasonJevError, "kill_status: "+err.Error())
 	}
 	if kill.Killed {
-		e.Gate.Reason = ReasonKilled
-		return d.finish(e, start)
+		return hold(ReasonKilled, "")
 	}
 
-	symbol := d.NextSymbol()
-	e.Symbol = symbol
+	if len(d.Cfg.Symbols) == 0 {
+		return hold(ReasonNoSymbols, "")
+	}
+	startIndex, err := readCursor(d.cursorPath())
+	if err != nil {
+		return hold(ReasonCursorError, "cursor: "+err.Error())
+	}
+	symbols := d.batchSymbols(startIndex)
+	if len(symbols) == 0 {
+		return hold(ReasonNoSymbols, "")
+	}
+
+	results := d.fetch(ctx, symbols)
+	failed := 0
+	for _, r := range results {
+		if r.skip || r.err != nil {
+			failed++
+		}
+	}
+	counts := scanCounts{total: len(symbols), failed: failed}
+
+	// Persist the cursor before any order leaves the process. If the write
+	// fails the tick holds: trading a batch whose position cannot be
+	// recorded would let a restart re-scan it while its orders are already
+	// out.
+	if err := writeCursor(d.cursorPath(), nextCursor(startIndex, len(symbols), len(d.Cfg.Symbols))); err != nil {
+		return hold(ReasonCursorError, "cursor: "+err.Error())
+	}
+
 	acct, err := d.Engine.Account(ctx)
 	if err != nil {
-		e.Error = "account: " + err.Error()
-		return d.finish(e, start)
+		return hold("", "account: "+err.Error())
 	}
 	positions, err := d.Engine.Positions(ctx)
 	if err != nil {
-		e.Error = "positions: " + err.Error()
-		return d.finish(e, start)
+		return hold("", "positions: "+err.Error())
 	}
 	caps, err := d.Engine.CapsStatus(ctx)
 	if err != nil {
-		e.Error = "caps_status: " + err.Error()
-		return d.finish(e, start)
+		return hold("", "caps_status: "+err.Error())
 	}
-	quote, err := d.Engine.Quote(ctx, symbol)
-	if err != nil {
-		e.Error = "quote: " + err.Error()
-		return d.finish(e, start)
+
+	entries := make([]Entry, 0, len(results))
+	for _, r := range results {
+		switch {
+		case r.skip:
+			continue
+		case r.err != nil:
+			e := Entry{Time: stamp, Symbol: r.symbol, Gate: Gate{Reason: ReasonFetchError}, Error: r.err.Error()}
+			e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+			entries = append(entries, d.finish(e, start))
+		default:
+			entries = append(entries, d.decide(ctx, start, stamp, r, acct, positions, caps, counts))
+		}
 	}
+	if len(entries) == 0 {
+		e := Entry{Time: stamp, Gate: Gate{Reason: ReasonNoSymbols}}
+		e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+		entries = append(entries, d.finish(e, start))
+	}
+	return entries
+}
+
+// decide takes one priced symbol through Jev, the gate, sizing, the
+// engine's order call, and the journal. Any failure returns a held entry:
+// no path here places an order after an error.
+func (d *Decider) decide(ctx context.Context, start time.Time, stamp string, r scanResult, acct Account, positions []Position, caps CapsStatus, counts scanCounts) Entry {
+	quote := r.quote
+	e := Entry{Time: stamp, Symbol: r.symbol}
+	e.ScanTotal, e.ScanFailed = counts.total, counts.failed
+
 	change := 0.0
 	if quote.PrevClose > 0 {
 		change = (quote.Last - quote.PrevClose) / quote.PrevClose * 100
@@ -206,7 +276,7 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 
 	state := map[string]any{
 		"now":       e.Time,
-		"symbol":    symbol,
+		"symbol":    r.symbol,
 		"quote":     map[string]any{"bid": quote.Bid, "ask": quote.Ask, "last": quote.Last, "prev_close": quote.PrevClose, "change_pct": change},
 		"account":   map[string]any{"equity_usd": acct.Equity, "cash_usd": acct.Cash, "buying_power_usd": acct.BuyingPower},
 		"positions": positionState(positions),
@@ -249,7 +319,7 @@ func (d *Decider) Tick(ctx context.Context) Entry {
 
 	e.Order = &OrderRecord{Qty: qty, Status: "submitted"}
 	result, err := d.Engine.PlaceOrder(ctx, PlaceOrderRequest{
-		Symbol:    symbol,
+		Symbol:    r.symbol,
 		Side:      answer.Choice,
 		Qty:       qty,
 		OrderType: "market",

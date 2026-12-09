@@ -6,13 +6,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 // fakeEngine records how it was called and replays scripted state.
 type fakeEngine struct {
+	mu sync.Mutex
+
 	armed, killed bool
 
 	armCalls, killCalls, accountCalls, positionCalls, capsCalls, quoteCalls, orderCalls int
@@ -20,42 +24,107 @@ type fakeEngine struct {
 	orderResult                                                                         PlaceOrderResult
 	orderErr                                                                            error
 	quote                                                                               Quote
+	// quoteErrs makes Quote fail for the named symbols, for the scan's
+	// fetch-failure path. Nil means every symbol answers.
+	quoteErrs map[string]error
+	// quoted records every symbol Quote was called for.
+	quoted map[string]struct{}
+	// ordered records every symbol an order was placed for.
+	ordered map[string]struct{}
 }
 
 func (f *fakeEngine) ArmState(context.Context) (ArmState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.armCalls++
 	return ArmState{Armed: f.armed}, nil
 }
 
 func (f *fakeEngine) KillState(context.Context) (KillState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.killCalls++
 	return KillState{Killed: f.killed}, nil
 }
 
 func (f *fakeEngine) Account(context.Context) (Account, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.accountCalls++
 	return Account{Equity: 500, Cash: 500, BuyingPower: 500}, nil
 }
 
 func (f *fakeEngine) Positions(context.Context) ([]Position, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.positionCalls++
 	return nil, nil
 }
 
 func (f *fakeEngine) CapsStatus(context.Context) (CapsStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.capsCalls++
 	return CapsStatus{PerOrderCapCents: 5000, DailyCapCents: 15000, DailyRemainingCents: 15000, Mode: "live"}, nil
 }
 
-func (f *fakeEngine) Quote(context.Context, string) (Quote, error) {
+func (f *fakeEngine) Quote(_ context.Context, symbol string) (Quote, error) {
+	f.mu.Lock()
 	f.quoteCalls++
-	return f.quote, nil
+	if f.quoted == nil {
+		f.quoted = make(map[string]struct{})
+	}
+	f.quoted[symbol] = struct{}{}
+	f.mu.Unlock()
+	if err, ok := f.quoteErrs[symbol]; ok {
+		return Quote{}, err
+	}
+	q := f.quote
+	q.Symbol = symbol
+	return q, nil
 }
 
 func (f *fakeEngine) PlaceOrder(_ context.Context, req PlaceOrderRequest) (PlaceOrderResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.orderCalls++
 	f.lastOrder = req
+	if f.ordered == nil {
+		f.ordered = make(map[string]struct{})
+	}
+	f.ordered[req.Symbol] = struct{}{}
 	return f.orderResult, f.orderErr
+}
+
+// orderedSymbols returns the distinct symbols an order was placed for.
+func (f *fakeEngine) orderedSymbols() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.ordered))
+	for s := range f.ordered {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// callCounts snapshots the counters under the lock.
+func (f *fakeEngine) callCounts() (quote, order int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.quoteCalls, f.orderCalls
+}
+
+// symbolsQuoted returns the distinct symbols Quote was asked about.
+func (f *fakeEngine) symbolsQuoted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.quoted))
+	for s := range f.quoted {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 type fakeJev struct {
@@ -77,11 +146,24 @@ func newDecider(t *testing.T, eng *fakeEngine, jev *fakeJev) *Decider {
 	t.Helper()
 	cfg := Defaults()
 	cfg.JournalPath = filepath.Join(t.TempDir(), "decisions.jsonl")
+	cfg.CursorPath = filepath.Join(t.TempDir(), "cursor.json")
 	cfg.Symbols = []string{"SPY"}
+	cfg.ScanBatch = 1
 	if eng.quote.Last == 0 {
 		eng.quote = defaultQuote()
 	}
 	return &Decider{Cfg: cfg, Engine: eng, Jev: jev, Now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
+}
+
+// only asserts a tick produced exactly one entry and returns it. Tests
+// that exercise a single-symbol config use it so a silent change in batch
+// size fails loudly instead of being read off entries[0].
+func only(t *testing.T, entries []Entry) Entry {
+	t.Helper()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	return entries[0]
 }
 
 func journalLines(t *testing.T, d *Decider) []Entry {
@@ -120,7 +202,7 @@ func TestDisarmedMakesNoOutboundCalls(t *testing.T) {
 	jev := &fakeJev{answer: strongAnswer("buy")}
 	d := newDecider(t, eng, jev)
 
-	e := d.Tick(context.Background())
+	e := only(t, d.Tick(context.Background()))
 
 	if e.Gate.Reason != ReasonNotArmed {
 		t.Fatalf("reason = %q, want %q", e.Gate.Reason, ReasonNotArmed)
@@ -143,7 +225,7 @@ func TestKilledMakesNoJevCall(t *testing.T) {
 	jev := &fakeJev{answer: strongAnswer("buy")}
 	d := newDecider(t, eng, jev)
 
-	if e := d.Tick(context.Background()); e.Gate.Reason != ReasonKilled {
+	if e := only(t, d.Tick(context.Background())); e.Gate.Reason != ReasonKilled {
 		t.Fatalf("reason = %q, want %q", e.Gate.Reason, ReasonKilled)
 	}
 	if jev.calls != 0 || eng.orderCalls != 0 {
@@ -233,7 +315,7 @@ func TestJevFailuresHold(t *testing.T) {
 			jev := &fakeJev{err: tc.err}
 			d := newDecider(t, eng, jev)
 
-			e := d.Tick(context.Background())
+			e := only(t, d.Tick(context.Background()))
 			if e.Gate.Reason != tc.reason {
 				t.Fatalf("reason = %q, want %q", e.Gate.Reason, tc.reason)
 			}
@@ -252,7 +334,7 @@ func TestExecutesOnStrongAnswer(t *testing.T) {
 	jev := &fakeJev{answer: strongAnswer("buy")}
 	d := newDecider(t, eng, jev)
 
-	e := d.Tick(context.Background())
+	e := only(t, d.Tick(context.Background()))
 
 	if !e.Gate.Passed || e.Order == nil || !e.Order.Placed {
 		t.Fatalf("entry = %+v, want executed order", e)
@@ -275,7 +357,7 @@ func TestEngineBlockIsJournaled(t *testing.T) {
 	jev := &fakeJev{answer: a}
 	d := newDecider(t, eng, jev)
 
-	e := d.Tick(context.Background())
+	e := only(t, d.Tick(context.Background()))
 
 	if e.Gate.Passed {
 		t.Fatal("gate passed on a blocked order")
@@ -294,7 +376,6 @@ func TestJournalIsAppendOnly(t *testing.T) {
 
 	d.Tick(context.Background())
 	eng.armed = true
-	eng.quote = defaultQuote()
 	d.Tick(context.Background())
 
 	if got := journalLines(t, d); len(got) != 2 {
@@ -339,18 +420,30 @@ func TestMarketOpen(t *testing.T) {
 	}
 }
 
-func TestRotationOneSymbolPerTick(t *testing.T) {
-	cfg := Defaults()
-	cfg.Symbols = []string{"AAPL", "MSFT", "SPY", "QQQ"}
-	d := &Decider{Cfg: cfg}
-	var got []string
-	for i := 0; i < 5; i++ {
-		got = append(got, d.NextSymbol())
+func TestBatchSymbolsWraps(t *testing.T) {
+	d := &Decider{Cfg: Config{Symbols: []string{"AAPL", "MSFT", "SPY", "QQQ"}, ScanBatch: 3}}
+	cases := []struct {
+		index int
+		want  []string
+	}{
+		{0, []string{"AAPL", "MSFT", "SPY"}},
+		{2, []string{"SPY", "QQQ", "AAPL"}},
+		{3, []string{"QQQ", "AAPL", "MSFT"}},
+		{7, []string{"QQQ", "AAPL", "MSFT"}}, // 7 % 4 == 3
 	}
-	want := []string{"AAPL", "MSFT", "SPY", "QQQ", "AAPL"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("rotation = %v, want %v", got, want)
+	for _, tc := range cases {
+		got := d.batchSymbols(tc.index)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("batchSymbols(%d) = %v, want %v", tc.index, got, tc.want)
 		}
+	}
+}
+
+// TestScanBatchCappedAtUniverse pins that a batch larger than the list
+// scans each symbol once instead of wrapping onto the same names twice.
+func TestScanBatchCappedAtUniverse(t *testing.T) {
+	d := &Decider{Cfg: Config{Symbols: []string{"AAPL", "MSFT"}, ScanBatch: 9}}
+	if got := len(d.batchSymbols(0)); got != 2 {
+		t.Fatalf("batch size = %d, want 2 (capped at universe)", got)
 	}
 }

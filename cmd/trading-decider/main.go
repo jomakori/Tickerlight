@@ -11,24 +11,32 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/jomakori/tickerlight/internal/decider"
+	"github.com/jomakori/tickerlight/internal/universe"
 )
 
 func main() {
 	interval := flag.Duration("interval", envDuration("DECIDER_INTERVAL", 15*time.Minute), "tick interval")
 	journal := flag.String("journal", envString("DECIDER_JOURNAL", "/data/decisions.jsonl"), "append-only decision journal")
+	cursor := flag.String("cursor", envString("DECIDER_CURSOR", decider.DefaultCursorPath), "persisted scan cursor")
+	scanBatch := flag.Int("scan-batch", envIntDefault("DECIDER_SCAN_BATCH", decider.Defaults().ScanBatch), "symbols per scan")
 	once := flag.Bool("once", false, "run a single tick and exit")
 	flag.Parse()
 
 	cfg := decider.Defaults()
 	cfg.Interval = *interval
 	cfg.JournalPath = *journal
+	cfg.CursorPath = *cursor
+	cfg.ScanBatch = *scanBatch
 	if s := envString("DECIDER_SYMBOLS", ""); s != "" {
-		cfg.Symbols = splitList(s)
+		symbols, err := universe.Parse(s)
+		if err != nil {
+			log.Fatalf("decider: DECIDER_SYMBOLS: %v", err)
+		}
+		cfg.Symbols = symbols
 	}
 	if v, ok := envInt("TRADING_MCP_PER_ORDER_CAP_CENTS"); ok {
 		cfg.PerOrderCapCents = v
@@ -47,6 +55,9 @@ func main() {
 		Token: os.Getenv("TRADING_MCP_HTTP_TOKEN"),
 		HTTP:  &http.Client{Timeout: 20 * time.Second},
 	}
+	// Bars is left nil until a bar feed is wired: the scan then prices every
+	// symbol in the batch and no symbol is skipped for lack of bars. Wire a
+	// marketdata.Source here to make ErrNoBars skips real.
 	d := &decider.Decider{
 		Cfg:    cfg,
 		Engine: engine,
@@ -61,9 +72,11 @@ func main() {
 			log.Printf("decider: market closed, skipping tick")
 			return
 		}
-		e := d.Tick(ctx)
-		log.Printf("decider: symbol=%s choice=%s passed=%v reason=%q order=%v latency=%dms",
-			e.Symbol, choiceOf(e), e.Gate.Passed, e.Gate.Reason, e.Order, e.LatencyMS)
+		entries := d.Tick(ctx)
+		for _, e := range entries {
+			log.Printf("decider: symbol=%s choice=%s passed=%v reason=%q order=%v scan=%d/%d latency=%dms",
+				e.Symbol, choiceOf(e), e.Gate.Passed, e.Gate.Reason, e.Order, e.ScanTotal, e.ScanFailed, e.LatencyMS)
+		}
 	}
 
 	run()
@@ -120,6 +133,13 @@ func envInt(key string) (int64, bool) {
 	return n, true
 }
 
+func envIntDefault(key string, def int) int {
+	if v, ok := envInt(key); ok {
+		return int(v)
+	}
+	return def
+}
+
 func envFloat(key string) (float64, bool) {
 	v := os.Getenv(key)
 	if v == "" {
@@ -130,14 +150,4 @@ func envFloat(key string) (float64, bool) {
 		return 0, false
 	}
 	return f, true
-}
-
-func splitList(s string) []string {
-	var out []string
-	for _, part := range strings.Split(s, ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
