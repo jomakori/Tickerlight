@@ -262,13 +262,16 @@ func TestDisarmedMakesNoOutboundCalls(t *testing.T) {
 	if jev.calls != 0 {
 		t.Errorf("jev calls = %d, want 0", jev.calls)
 	}
-	for name, n := range map[string]int{"account": eng.accountCalls, "positions": eng.positionCalls, "caps": eng.capsCalls, "quote": eng.quoteCalls, "order": eng.orderCalls} {
+	for name, n := range map[string]int{"account": eng.accountCalls, "positions": eng.positionCalls, "caps": eng.capsCalls, "order": eng.orderCalls} {
 		if n != 0 {
 			t.Errorf("%s calls = %d, want 0", name, n)
 		}
 	}
-	if got := journalLines(t, d); len(got) != 1 || got[0].Gate.Reason != ReasonNotArmed {
-		t.Fatalf("journal = %+v, want one not_armed line", got)
+	if e.ScanTotal == 0 {
+		t.Errorf("ScanTotal = %d, want > 0 (the scan runs before the arm gate)", e.ScanTotal)
+	}
+	if got := journalLines(t, d); len(got) != 1 || got[0].Gate.Reason != ReasonNotArmed || got[0].ScanTotal == 0 {
+		t.Fatalf("journal = %+v, want one not_armed line with ScanTotal > 0", got)
 	}
 }
 
