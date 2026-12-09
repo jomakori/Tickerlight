@@ -88,6 +88,13 @@ var sp500 = []string{
 	"XOM", "XYL", "XYZ", "YUM", "ZBH", "ZBRA", "ZTS",
 }
 
+// SP500 returns a copy of the S&P 500 constituent list.
+func SP500() []string {
+	out := make([]string, len(sp500))
+	copy(out, sp500)
+	return out
+}
+
 // Parse turns a universe spec into the symbols to scan. "sp500" (in any case,
 // surrounding space ignored) selects the whole constituent list; anything else
 // is a comma-separated symbol list. Tokens are trimmed and uppercased, and

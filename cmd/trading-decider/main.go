@@ -24,6 +24,7 @@ func main() {
 	cursor := flag.String("cursor", envString("DECIDER_CURSOR", decider.DefaultCursorPath), "persisted scan cursor")
 	scanBatch := flag.Int("scan-batch", envIntDefault("DECIDER_SCAN_BATCH", decider.Defaults().ScanBatch), "symbols per scan")
 	llmDailyCap := flag.Int("llm-daily-cap", envIntDefault("DECIDER_LLM_DAILY_CAP", decider.Defaults().LLMDailyCap), "max Jev calls per UTC day")
+	llmTopN := flag.Int("llm-top-n", envIntDefault("DECIDER_LLM_TOP_N", decider.Defaults().LLMTopN), "screen winners sent to Jev per tick")
 	once := flag.Bool("once", false, "run a single tick and exit")
 	flag.Parse()
 
@@ -33,6 +34,7 @@ func main() {
 	cfg.CursorPath = *cursor
 	cfg.ScanBatch = *scanBatch
 	cfg.LLMDailyCap = *llmDailyCap
+	cfg.LLMTopN = *llmTopN
 	if s := envString("DECIDER_SYMBOLS", ""); s != "" {
 		symbols, err := universe.Parse(s)
 		if err != nil {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jomakori/tickerlight/internal/marketdata"
+	"github.com/jomakori/tickerlight/internal/universe"
 )
 
 // Config is the decider's whole runtime configuration.
@@ -44,7 +45,7 @@ type Config struct {
 func Defaults() Config {
 	return Config{
 		Interval:         15 * time.Minute,
-		Symbols:          []string{"AAPL", "MSFT", "SPY", "QQQ"},
+		Symbols:          universe.SP500(),
 		PerOrderCapCents: 5000,
 		MaxQtyPerSymbol:  25,
 		MinProbability:   0.65,
