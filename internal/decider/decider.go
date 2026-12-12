@@ -258,12 +258,23 @@ type scanCounts struct {
 	failed int
 }
 
+// scanBarCount is the bar window every batch fetch requests: enough for
+// the screen to rank a symbol (screenBars) and for the exit plan's ATR
+// (ATRPeriod+1). The wider of the two wins, so the fetch never hands the
+// screen a set it must call incomplete for every symbol.
+func scanBarCount() int {
+	if n := defaultExitParams.ATRPeriod + 1; n > screenBars {
+		return n
+	}
+	return screenBars
+}
+
 // bars fetches the daily bars for symbol, via d.Bars when set.
 func (d *Decider) bars(ctx context.Context, symbol string) ([]marketdata.Bar, error) {
 	if d.Bars != nil {
 		return d.Bars(ctx, symbol)
 	}
-	return marketdata.Daily(ctx, marketDataClient, symbol, defaultExitParams.ATRPeriod+1)
+	return marketdata.Daily(ctx, marketDataClient, symbol, scanBarCount())
 }
 
 // intradayBars fetches the 15-minute bars the Monte Carlo gate samples
