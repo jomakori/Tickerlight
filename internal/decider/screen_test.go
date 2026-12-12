@@ -318,6 +318,25 @@ func TestScreenTopNDefault(t *testing.T) {
 	}
 }
 
+// TestScanBarCountCoversReaders: the batch fetch must ask for at least as
+// many bars as both readers need, or every symbol is fetched short and the
+// screen selects nothing while the scan still reports no failures.
+func TestScanBarCountCoversReaders(t *testing.T) {
+	cases := []struct {
+		name string
+		want int
+	}{
+		{name: "screen", want: screenBars},
+		{name: "exit atr", want: defaultExitParams.ATRPeriod + 1},
+	}
+	got := scanBarCount()
+	for _, c := range cases {
+		if got < c.want {
+			t.Fatalf("scanBarCount() = %d, want >= %s window %d", got, c.name, c.want)
+		}
+	}
+}
+
 func closeEnough(got, want float64) bool {
 	return math.Abs(got-want) <= 1e-9
 }
