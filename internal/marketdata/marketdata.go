@@ -42,7 +42,7 @@ const defaultRange = "1mo"
 // widest window Yahoo serves for that interval, so a caller asking for n
 // bars is not silently capped at a few sessions and then truncated.
 var ranges = map[string]string{
-	"1d":  "1mo", // daily bars: one month, the window Daily has always used
+	"1d":  "3mo", // daily bars: 1mo yields 20-22 sessions, under the screen's 21-bar floor
 	"1m":  "7d",  // Yahoo serves 1m bars for at most 7 days
 	"2m":  "60d", // 2m through 90m bars reach back 60 days
 	"5m":  "60d",
