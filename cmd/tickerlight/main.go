@@ -195,6 +195,24 @@ func main() {
 		}
 	}
 
+	var ledgerSource func() server.LedgerReading
+	if *journalPath != "" {
+		// Re-read per render: the engine appends fills after this pod starts,
+		// and a boot-time snapshot hid them until the next restart.
+		ledgerSource = func() server.LedgerReading {
+			loaded, err := journalread.Load(*journalPath)
+			switch {
+			case errors.Is(err, journalread.ErrNotFound):
+				return server.LedgerReading{Source: "attempt journal (no attempts recorded yet)"}
+			case err != nil:
+				log.Error("read journal", "path", *journalPath, "err", err)
+				return server.LedgerReading{Source: "attempt journal unreadable"}
+			default:
+				return server.LedgerReading{Rows: loaded, Source: "attempt journal"}
+			}
+		}
+	}
+
 	// The status snapshot is the engine's own account of itself, and it is read
 	// only alongside a journal: sample mode has no engine and keeps its
 	// sample-data copy. A snapshot that is missing or unusable is not fatal —
@@ -248,6 +266,7 @@ func main() {
 
 	handler := server.New(server.Options{
 		Rows:      rows,
+		Ledger:    ledgerSource,
 		Log:       log,
 		Source:    source,
 		Status:    statusSource,
