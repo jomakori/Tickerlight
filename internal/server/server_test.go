@@ -852,3 +852,27 @@ func TestNoPathServesTheCalibrationSample(t *testing.T) {
 		}
 	}
 }
+
+func TestLedgerIsRereadPerRender(t *testing.T) {
+	var live []tickerdata.Attempt
+	h := New(Options{
+		Rows:   tickerdata.Sample(),
+		Ledger: func() LedgerReading { return LedgerReading{Rows: live, Source: "attempt journal"} },
+		Now:    func() time.Time { return tickerdata.SampleNow },
+		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	before := get(t, h, "/journal")
+	if strings.Contains(before.body, "RKT") {
+		t.Error("ledger row rendered before the engine wrote it")
+	}
+
+	live = append(live, tickerdata.Attempt{
+		ID: 48, TS: tickerdata.SampleNow, Symbol: "RKT", Side: "buy",
+		Qty: 3.19, Px: 15.67, Notional: 50, Outcome: tickerdata.Filled,
+	})
+	after := get(t, h, "/journal")
+	if !strings.Contains(after.body, "RKT") {
+		t.Error("row written after boot never reached the journal page")
+	}
+}

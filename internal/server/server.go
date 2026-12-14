@@ -22,6 +22,11 @@ type Options struct {
 	// Rows is the read-only ledger the console renders. Nil renders the empty
 	// state rather than fetching anything.
 	Rows []tickerdata.Attempt
+	// Ledger, when set, replaces Rows and is called once per render, so a
+	// page left open follows the engine's attempt journal instead of the
+	// rows the console booted with. It is how the live console stays current:
+	// a fill written after the pod started was invisible until a restart.
+	Ledger func() LedgerReading
 	// Now is the wall clock used for the 24h window and the cooldown timer.
 	Now func() time.Time
 	// Log receives one line per request.
@@ -60,6 +65,14 @@ type DecisionsReading struct {
 	Unavailable bool
 }
 
+// LedgerReading is one read of the attempt journal: the rows, plus the
+// header line that says where the page's rows came from (a journal, an
+// unreadable journal, or nothing recorded yet).
+type LedgerReading struct {
+	Rows   []tickerdata.Attempt
+	Source string
+}
+
 // New returns the console handler. It serves HTML and embedded static assets,
 // and makes two kinds of outbound call, both to the engine over loopback: the
 // read-only caps_status tool, and — only where Options.Arm is set — the
@@ -72,7 +85,7 @@ func New(opts Options) http.Handler {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.DiscardHandler)
 	}
-	s := &server{rows: opts.Rows, now: opts.Now, log: opts.Log, source: opts.Source, status: opts.Status, caps: opts.Caps, decisions: opts.Decisions, arm: opts.Arm}
+	s := &server{rows: opts.Rows, ledger: opts.Ledger, now: opts.Now, log: opts.Log, source: opts.Source, status: opts.Status, caps: opts.Caps, decisions: opts.Decisions, arm: opts.Arm}
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /static/", http.StripPrefix("/static/", cacheStatic(http.FileServer(web.Static()))))
@@ -95,7 +108,9 @@ func New(opts Options) http.Handler {
 }
 
 type server struct {
-	rows   []tickerdata.Attempt
+	rows []tickerdata.Attempt
+	// ledger, when set, re-reads the attempt journal per render.
+	ledger func() LedgerReading
 	now    func() time.Time
 	log    *slog.Logger
 	source string
@@ -111,11 +126,16 @@ type server struct {
 // or just the swapped <main>, depending on the HX-Request header.
 func (s *server) page(tab string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		v := ui.NewView(s.rows, s.now())
+		rows, source := s.rows, s.source
+		if s.ledger != nil {
+			lr := s.ledger()
+			rows, source = lr.Rows, lr.Source
+		}
+		v := ui.NewView(rows, s.now())
 		v.Tab = tab
 		v.Range = tickerdata.ParseRange(r.URL.Query().Get("range"))
 		v.Filter = parseFilter(r)
-		v.Source = s.source
+		v.Source = source
 		if s.status != nil {
 			v.Status = s.status()
 		}
@@ -150,7 +170,7 @@ func (s *server) page(tab string) http.HandlerFunc {
 				raw = r.URL.Query().Get("a")
 			}
 			if id, err := strconv.Atoi(raw); err == nil && id > 0 {
-				row, ok := tickerdata.ByID(s.rows, id)
+				row, ok := tickerdata.ByID(rows, id)
 				if !ok {
 					s.notFound(w, r)
 					return
