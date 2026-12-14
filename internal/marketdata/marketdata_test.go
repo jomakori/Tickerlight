@@ -99,9 +99,9 @@ func TestRangeAndIntervalPerRequest(t *testing.T) {
 		wantInterval string
 	}{
 		{
-			name:         "daily asks one month of daily bars",
-			call:         func(c *http.Client) ([]Bar, error) { return Daily(context.Background(), c, "SPY", 20) },
-			wantRange:    "1mo",
+			name:         "daily asks three months of daily bars",
+			call:         func(c *http.Client) ([]Bar, error) { return Daily(context.Background(), c, "SPY", 21) },
+			wantRange:    "3mo",
 			wantInterval: "1d",
 		},
 		{
