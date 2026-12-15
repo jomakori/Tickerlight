@@ -27,4 +27,10 @@ const (
 	ReasonLLMBudget  = "llm_budget"
 	ReasonNoExitPlan = "no_exit_plan"
 	ReasonMonteCarlo = "montecarlo"
+
+	ReasonMarketClosed = "market_closed"
+	// Quote guards — skip the tick when the quote cannot be trusted.
+	ReasonQuoteInvalid = "quote_invalid" // non-positive bid/ask or ask<=bid
+	ReasonQuoteStale   = "quote_stale"   // timestamp missing, unparsable, or older than max age
+	ReasonQuoteWide    = "quote_wide"    // spread exceeds the bps threshold
 )

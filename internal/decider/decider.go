@@ -57,6 +57,9 @@ type Config struct {
 	// LLMDailyCap is the most Jev calls one UTC day may make, counted
 	// from the decisions journal. Zero means defaultDailyCap.
 	LLMDailyCap int
+	// Quote guards.
+	MaxQuoteSpreadBPS float64 // reject quote when spread > this many bps (default 100)
+	MaxQuoteAgeSec    float64 // reject quote when LastUpdate older than this seconds (default 60)
 }
 
 // Defaults returns the production thresholds.
@@ -77,6 +80,8 @@ func Defaults() Config {
 		CursorPath:               DefaultCursorPath,
 		LLMTopN:                  defaultTopN,
 		LLMDailyCap:              defaultDailyCap,
+		MaxQuoteSpreadBPS:        defaultMaxQuoteSpreadBPS,
+		MaxQuoteAgeSec:           defaultMaxQuoteAgeSec,
 	}
 }
 
@@ -309,6 +314,10 @@ func (d *Decider) Tick(ctx context.Context) []Entry {
 		return []Entry{d.finish(e, start)}
 	}
 
+	if !MarketSession(start) {
+		return hold(ReasonMarketClosed, "")
+	}
+
 	d.Supervise(ctx)
 
 	// Read the day's Jev tally before anything is fetched. A journal that
@@ -428,6 +437,12 @@ func (d *Decider) decide(ctx context.Context, start time.Time, stamp string, r s
 	if err != nil {
 		e.Gate.Reason = ReasonFetchError
 		e.Error = "quote: " + err.Error()
+		return d.finish(e, start)
+	}
+	if reason := QuoteGuard(quote, d.now(), d.Cfg); reason != "" {
+		// Skipped before the judge: no Jev record, no order, no verdict row.
+		e.Quote = &QuoteRecord{Last: quote.Last, PrevClose: quote.PrevClose}
+		e.Gate.Reason = reason
 		return d.finish(e, start)
 	}
 
