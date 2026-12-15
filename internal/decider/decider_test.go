@@ -183,8 +183,11 @@ func (f *fakeJev) Decide(context.Context, any) (Answer, error) {
 	return f.answer, f.err
 }
 
+// testNow is a regular-session weekday: 2026-11-13 10:00 America/New_York.
+var testNow = time.Date(2026, 11, 13, 15, 0, 0, 0, time.UTC)
+
 func defaultQuote() Quote {
-	return Quote{Symbol: "SPY", Bid: 612.30, Ask: 612.50, Last: 612.40, PrevClose: 610.10}
+	return Quote{Symbol: "SPY", Bid: 612.30, Ask: 612.50, Last: 612.40, PrevClose: 610.10, LastUpdate: testNow.Add(-10 * time.Second).Format(time.RFC3339)}
 }
 
 func newDecider(t *testing.T, eng *fakeEngine, jev *fakeJev) *Decider {
@@ -203,7 +206,7 @@ func newDecider(t *testing.T, eng *fakeEngine, jev *fakeJev) *Decider {
 		Jev:          jev,
 		Bars:         func(context.Context, string) ([]marketdata.Bar, error) { return fakeBars(), nil },
 		IntradayBars: func(context.Context, string) ([]marketdata.Bar, error) { return fakeIntradayBarsUp(), nil },
-		Now:          func() time.Time { return time.Unix(1_700_000_000, 0) },
+		Now:          func() time.Time { return testNow },
 	}
 }
 

@@ -93,14 +93,17 @@ func TestDailyCapStopsExactlyAtCap(t *testing.T) {
 }
 
 // TestDailyCapResetsAtUTCMidnight pins that the tally is per UTC calendar
-// day: a new day's first tick may spend again with no other reset.
+// day: a new day's first tick may spend again with no other reset. Both
+// ticks sit inside regular trading hours since Tick now holds outside the
+// session; the UTC calendar date still rolls from Wednesday to Thursday.
 func TestDailyCapResetsAtUTCMidnight(t *testing.T) {
-	now := time.Date(2026, time.December, 9, 23, 59, 0, 0, time.UTC)
+	now := time.Date(2026, time.December, 9, 20, 0, 0, 0, time.UTC) // 15:00 ET Wed, regular session
 	eng := &fakeEngine{armed: true, orderResult: PlaceOrderResult{Executed: true, Outcome: "executed"}}
 	jev := &fakeJev{answer: strongAnswer("buy")}
 	d := newDecider(t, eng, jev)
 	d.Cfg.LLMDailyCap = 1
 	d.Now = func() time.Time { return now }
+	eng.quote.LastUpdate = now.Add(-10 * time.Second).Format(time.RFC3339)
 
 	if e := only(t, d.Tick(context.Background())); !e.Gate.Passed {
 		t.Fatalf("day 1 first tick = %+v, want a call", e)
@@ -109,7 +112,8 @@ func TestDailyCapResetsAtUTCMidnight(t *testing.T) {
 		t.Fatalf("day 1 second tick = %q, want %q", e.Gate.Reason, ReasonLLMBudget)
 	}
 
-	now = now.Add(2 * time.Minute) // 00:01 UTC on the next day
+	now = time.Date(2026, time.December, 10, 15, 0, 0, 0, time.UTC) // 10:00 ET Thu, next UTC day
+	eng.quote.LastUpdate = now.Add(-10 * time.Second).Format(time.RFC3339)
 	e := only(t, d.Tick(context.Background()))
 	if !e.Gate.Passed || e.Jev == nil {
 		t.Fatalf("day 2 tick = %+v, want the cap to reset at UTC midnight", e)

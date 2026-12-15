@@ -111,7 +111,7 @@ func newScanDecider(t *testing.T, eng *fakeEngine, jev *fakeJev, bars *fakeBarSo
 		Jev:          jev,
 		Bars:         bars.Bars,
 		IntradayBars: func(context.Context, string) ([]marketdata.Bar, error) { return fakeIntradayBarsUp(), nil },
-		Now:          func() time.Time { return time.Unix(1_700_000_000, 0) },
+		Now:          func() time.Time { return testNow },
 	}
 }
 
