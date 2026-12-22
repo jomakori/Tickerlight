@@ -172,7 +172,7 @@ func ArmCard(a ArmData) templ.Component {
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}
-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 21, "\"> <label><span>Window (minutes, leave blank to stay armed until you disarm)</span> <input type=\"number\" name=\"ttl_minutes\" min=\"1\" max=\"5760\" placeholder=\"blank = open-ended\"></label> <label><span>Per-order cap (cents, max ")
+				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 21, "\"> <label><span>Window (minutes; blank or 0 stays armed until you disarm)</span> <input type=\"number\" name=\"ttl_minutes\" min=\"0\" placeholder=\"blank or 0 = until manually disarmed\"></label> <label><span>Per-order cap (cents, max ")
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}

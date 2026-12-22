@@ -147,7 +147,7 @@ func (s *server) armHandler() http.HandlerFunc {
 
 		ttlSeconds, err := parseTTLSeconds(r.PostFormValue("ttl_minutes"))
 		if err != nil {
-			redirectArm(w, r, "invalid", "the window must be between 1 and 5760 minutes")
+			redirectArm(w, r, "invalid", "the window must be blank or 0 for open-ended, or a positive whole number of minutes")
 			return
 		}
 		perOrder, err := parseOptionalCents(r.PostFormValue("per_order_cap_cents"))
@@ -283,17 +283,22 @@ func ctlQuery(action, status, journalError string) url.Values {
 }
 
 // parseTTLSeconds reads the arming window field. A blank value or "0" means
-// open-ended — armed until the operator disarms or kills (the engine caps it
-// at four days), sent to the engine as TTLSeconds 0. Any other value must be
-// a whole number of minutes in 1..5760, converted to seconds.
+// open-ended — armed until the operator disarms or kills it, sent to the
+// engine as TTLSeconds 0 (the engine treats an absent or zero expiry as
+// valid until disarm). Any other value must be a positive whole number of
+// minutes, converted to seconds; there is no console-side ceiling, since the
+// engine enforces its own. Only a negative or non-numeric value is refused.
 func parseTTLSeconds(raw string) (int, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "0" {
 		return 0, nil
 	}
 	minutes, err := strconv.Atoi(raw)
-	if err != nil || minutes <= 0 || minutes > 4*24*60 {
-		return 0, errors.New("invalid ttl")
+	if err != nil {
+		return 0, errors.New("invalid ttl: must be a whole number of minutes")
+	}
+	if minutes < 0 {
+		return 0, errors.New("invalid ttl: must not be negative")
 	}
 	return minutes * 60, nil
 }
