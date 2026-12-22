@@ -187,19 +187,51 @@ func TestArmRoute(t *testing.T) {
 		}
 	})
 
-	t.Run("an out-of-range window is refused before the engine", func(t *testing.T) {
+	t.Run("a window beyond four days is no longer refused", func(t *testing.T) {
+		var got armctl.Request
+		srv := armConsole(t, func(ctx context.Context, req armctl.Request) (armctl.Result, error) {
+			got = req
+			return okArm(ctx, req)
+		})
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, armPost("0123456789abcdef0123456789abcdef", url.Values{"confirm": {"on"}, "ttl_minutes": {"5761"}}))
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("status = %d, want 303 (body %q)", rec.Code, rec.Body.String())
+		}
+		if got.TTLSeconds != 5761*60 {
+			t.Fatalf("engine request TTLSeconds = %d, want %d", got.TTLSeconds, 5761*60)
+		}
+	})
+
+	t.Run("a negative window is refused before the engine", func(t *testing.T) {
 		called := false
 		srv := armConsole(t, func(ctx context.Context, req armctl.Request) (armctl.Result, error) {
 			called = true
 			return armctl.Result{}, nil
 		})
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, armPost("0123456789abcdef0123456789abcdef", url.Values{"confirm": {"on"}, "ttl_minutes": {"5761"}}))
+		srv.ServeHTTP(rec, armPost("0123456789abcdef0123456789abcdef", url.Values{"confirm": {"on"}, "ttl_minutes": {"-5"}}))
 		if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/policy?arm=invalid") {
 			t.Fatalf("Location = %q, want an invalid outcome", loc)
 		}
 		if called {
-			t.Fatal("engine was called for an out-of-range window")
+			t.Fatal("engine was called for a negative window")
+		}
+	})
+
+	t.Run("a non-numeric window is refused before the engine", func(t *testing.T) {
+		called := false
+		srv := armConsole(t, func(ctx context.Context, req armctl.Request) (armctl.Result, error) {
+			called = true
+			return armctl.Result{}, nil
+		})
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, armPost("0123456789abcdef0123456789abcdef", url.Values{"confirm": {"on"}, "ttl_minutes": {"abc"}}))
+		if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/policy?arm=invalid") {
+			t.Fatalf("Location = %q, want an invalid outcome", loc)
+		}
+		if called {
+			t.Fatal("engine was called for a non-numeric window")
 		}
 	})
 

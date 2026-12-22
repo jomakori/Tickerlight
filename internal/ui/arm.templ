@@ -38,8 +38,8 @@ templ ArmCard(a ArmData) {
 				<form class="arm-form" method="post" action="/arm">
 					<input type="hidden" name="csrf" value={ a.CSRF }/>
 					<label>
-						<span>Window (minutes, leave blank to stay armed until you disarm)</span>
-						<input type="number" name="ttl_minutes" min="1" max="5760" placeholder="blank = open-ended"/>
+						<span>Window (minutes; blank or 0 stays armed until you disarm)</span>
+						<input type="number" name="ttl_minutes" min="0" placeholder="blank or 0 = until manually disarmed"/>
 					</label>
 					<label>
 						<span>Per-order cap (cents, max { armInt(a.PerOrderCeilingCents) })</span>

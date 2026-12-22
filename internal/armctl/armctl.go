@@ -33,7 +33,10 @@ var ErrNoAdminListener = errors.New("engine has no admin listener (too old, or n
 // what the engine's state actually is right now cannot be said.
 var ErrStateUnknown = errors.New("state unknown, nothing changed")
 
-// Request is one arming window. Zero caps mean the engine's ceiling.
+// Request is one arming window. Zero caps mean the engine's ceiling. Zero
+// TTLSeconds (sent to the engine as ttl_seconds: 0) means open-ended — armed
+// until the operator disarms or kills it; this is sent explicitly, not
+// omitted, since the engine treats an absent or zero expiry the same way.
 type Request struct {
 	TTLSeconds       int
 	PerOrderCapCents int64
