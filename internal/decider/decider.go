@@ -179,12 +179,19 @@ type Entry struct {
 	ScanFailed int `json:"scan_failed"`
 }
 
-// ExitPlanRecord is the exit-plan portion of a buy's journal line.
+// ExitPlanRecord is the exit-plan portion of a buy or adoption line.
 type ExitPlanRecord struct {
 	Stop   float64 `json:"stop"`
 	Target float64 `json:"target"`
 	ATR    float64 `json:"atr"`
+	// PlanSource marks a plan that was not derived by the judge buy path.
+	// Empty means the normal judge exit plan.
+	PlanSource string `json:"plan_source,omitempty"`
 }
+
+// PlanSourceATRAdoption marks a plan adopted for a position the journal
+// never saw the decider buy.
+const PlanSourceATRAdoption = "atr_adoption"
 
 // MCRecord is the Monte Carlo pre-trade gate's portion of a buy's
 // journal line.
@@ -246,6 +253,11 @@ type BarsFunc func(ctx context.Context, symbol string) ([]marketdata.Bar, error)
 // buy's exit plan is derived from.
 var defaultExitParams = exits.Params{ATRPeriod: 14, StopATR: 2.0, TargetATR: 4.0}
 
+// adoptionExitParams are the ATR period and stop/target multiples for a
+// plan adopted for an unmanaged position: ATR(14), stop entry - 2*ATR,
+// target entry + 3*ATR.
+var adoptionExitParams = exits.Params{ATRPeriod: 14, StopATR: 2.0, TargetATR: 3.0}
+
 // marketDataClient is the HTTP client marketdata fetches use, per its own
 // 5s timeout contract.
 var marketDataClient = &http.Client{Timeout: 5 * time.Second}
@@ -300,11 +312,13 @@ func (d *Decider) intradayBars(ctx context.Context, symbol string) ([]marketdata
 //
 // The batch scan, its cursor advance, and its scan_total/scan_failed
 // counts run next and unconditionally, so a disarmed pod still proves the
-// pipeline. The arm and kill guards are evaluated after the scan and stay
-// fail-closed: they yield a held entry that carries the scan counts and
-// no order. A failed account/positions/caps read after the guards also
-// holds. A symbol the venue has no bars for, or whose bars/quote fetch
-// failed, is never evaluated — it is counted in scan_failed and skipped.
+// pipeline. Exit supervision runs even earlier and ignores arm/kill state:
+// sells are always allowed so an adopted plan can always exit. The arm and
+// kill guards gate only new entries and stay fail-closed: they yield a held
+// entry that carries the scan counts and no order. A failed account,
+// positions or caps read after the guards also holds. A symbol the venue has
+// no bars for, or whose bars/quote fetch failed, is never evaluated — it is
+// counted in scan_failed and skipped.
 func (d *Decider) Tick(ctx context.Context) []Entry {
 	start := d.now()
 	stamp := start.UTC().Format(time.RFC3339)

@@ -110,8 +110,9 @@ func (c *EngineClient) Account(ctx context.Context) (Account, error) {
 
 // Position is one open venue position as the engine reports it.
 type Position struct {
-	Symbol string
-	Qty    float64
+	Symbol        string
+	Qty           float64
+	AvgEntryPrice float64
 }
 
 // Positions reads the engine's positions tool. Context for the Jev call.
@@ -131,7 +132,8 @@ func (c *EngineClient) Positions(ctx context.Context) ([]Position, error) {
 	for _, line := range strings.Split(text, "\n") {
 		fields := parseFields(line)
 		qty, _ := strconv.ParseFloat(fields["qty"], 64)
-		out = append(out, Position{Symbol: fields["symbol"], Qty: qty})
+		avgEntry, _ := strconv.ParseFloat(fields["avg_entry_price"], 64)
+		out = append(out, Position{Symbol: fields["symbol"], Qty: qty, AvgEntryPrice: avgEntry})
 	}
 	return out, nil
 }
@@ -220,6 +222,10 @@ type PlaceOrderRequest struct {
 	Qty       float64
 	OrderType string // "market"
 	Price     float64
+	// ClientOrderID is the caller's stable idempotency key. Exits derive a
+	// deterministic one from the position and plan so a restart or re-scan
+	// replays the same intent instead of duplicating the sell.
+	ClientOrderID string
 }
 
 // PlaceOrderResult is the engine's outcome for one place_order call.
@@ -236,13 +242,17 @@ type PlaceOrderResult struct {
 // the only thing that can refuse an order — this method never second-
 // guesses it and never retries.
 func (c *EngineClient) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (PlaceOrderResult, error) {
-	text, isErr, err := callTool(ctx, c.URL, c.Token, "place_order", map[string]any{
+	args := map[string]any{
 		"symbol":     req.Symbol,
 		"side":       req.Side,
 		"order_type": req.OrderType,
 		"qty":        req.Qty,
 		"price":      req.Price,
-	}, c.http())
+	}
+	if req.ClientOrderID != "" {
+		args["client_order_id"] = req.ClientOrderID
+	}
+	text, isErr, err := callTool(ctx, c.URL, c.Token, "place_order", args, c.http())
 	if err != nil {
 		return PlaceOrderResult{}, err
 	}
