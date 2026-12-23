@@ -252,7 +252,7 @@ func strongAnswer(choice string) Answer {
 	}
 }
 
-func TestDisarmedMakesNoOutboundCalls(t *testing.T) {
+func TestDisarmedMakesNoTradingCalls(t *testing.T) {
 	eng := &fakeEngine{armed: false}
 	jev := &fakeJev{answer: strongAnswer("buy")}
 	d := newDecider(t, eng, jev)
@@ -265,7 +265,12 @@ func TestDisarmedMakesNoOutboundCalls(t *testing.T) {
 	if jev.calls != 0 {
 		t.Errorf("jev calls = %d, want 0", jev.calls)
 	}
-	for name, n := range map[string]int{"account": eng.accountCalls, "positions": eng.positionCalls, "caps": eng.capsCalls, "order": eng.orderCalls} {
+	// Supervision now reads positions before the arm guard so existing
+	// exits still run while disarmed; nothing else may be called.
+	if eng.positionCalls != 1 {
+		t.Errorf("positions calls = %d, want 1 (supervision reads positions)", eng.positionCalls)
+	}
+	for name, n := range map[string]int{"account": eng.accountCalls, "caps": eng.capsCalls, "order": eng.orderCalls} {
 		if n != 0 {
 			t.Errorf("%s calls = %d, want 0", name, n)
 		}
